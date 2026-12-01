@@ -904,11 +904,18 @@ path is valid. Entries are sorted by path. Modes are non-negative integers,
 sizes are non-negative safe integers, and all content/chunk/root/plan
 digests are lowercase `sha256:<64 hex>`. Chunk lists are ordered,
 duplicate-free, and limited to 256 chunks per file and 4096 entries per
-manifest. A file's content digest commits to its ordered chunks; a symlink
-uses one verified chunk containing its target. `rootDigest` commits to the
-scope, revision, base revision, and canonical entries. The reconciler treats
-every manifest object as immutable and rejects a changed object observed
-under an already recorded revision.
+manifest. A file's content digest is the `sha256:` digest of its bytes,
+which are its chunks' bytes in list order, so a one-chunk file's content
+digest equals that chunk's digest; a symlink uses one verified chunk
+containing its target. `rootDigest` names the whole manifest object: a
+manifest the reconciler builds gives it a value that commits to the scope,
+revision, base revision, and canonical entries. This interface fixes no
+encoding for that commitment, so the reconciler checks only the digest form
+of a `rootDigest` it receives and never recomputes it; a received manifest
+is not `invalid_manifest` because its `rootDigest` differs from a value the
+reconciler would compute. The reconciler treats every manifest object as
+immutable and rejects a changed object observed under an already recorded
+revision.
 
 `reconcile` captures the local manifest and reads the remote head, then
 requires both to name the supplied base manifest revision as their common

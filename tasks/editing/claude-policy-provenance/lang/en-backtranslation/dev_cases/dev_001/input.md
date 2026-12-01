@@ -176,5 +176,8 @@ This round's oracle also parses the records actually printed by
 `--audit` / `--leases` / `--approvals` / `--integrity`, checking record by
 record the "exact record" field sets prescribed by the interface document,
 the counts, the event chain, and whether these records agree with the
-receipts the hooks returned at the time. `run_public_case.py` and its
-original fixtures and assertions remain unchanged.
+receipts the hooks returned at the time. `run_public_case.py` keeps its
+original fixtures and assertions, except that its same-identity conflict
+check follows the conflict reply fixed in `02_interface_and_delivery.md`
+("Policy and state"): same receipt identity, `deny`, and none of the
+established lease, ticket, effect, or delegation.

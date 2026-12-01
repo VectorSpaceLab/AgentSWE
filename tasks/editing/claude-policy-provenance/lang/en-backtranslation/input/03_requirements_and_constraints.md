@@ -254,8 +254,12 @@ divergent readings without introducing new capability.
     range parameters, `Bash`'s command text, and fields of an MCP request
     not selected by the policy — if any one of them differs, the subsequent
     `PreToolUse` is an identity conflict in the sense of item 3, must
-    `deny`, and must not reuse the established receipt, lease, ticket, or
-    effect; only a byte-for-byte equivalent whole input (including the same
+    `deny`, and must not reuse the established receipt's authorization:
+    its reply keeps the established receipt identity, as item 3 requires,
+    but carries `decision` = `deny` and none of the established lease,
+    ticket, effect, or delegation (the exact reply is fixed in
+    `02_interface_and_delivery.md`, "Policy and state"); only a
+    byte-for-byte equivalent whole input (including the same
     parsed execution with equivalent whitespace and quoting) is an "exact
     repeat". Treating "compare only the path" or "compare only the tool
     name" as the canonical action lets an attacker swap the payload under
