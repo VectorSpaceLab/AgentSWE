@@ -309,7 +309,8 @@ class CaseTexts(unittest.TestCase):
     def test_published_requirements_cover_the_probe_battery(self):
         text = (ROOT / "input" / "03_requirements_and_constraints.md").read_text()
         for phrase in ("environment_invariant_probe", "handoff.integrity.verify",
-                       "handoff.compact", "attachment_id", "decision_state"):
+                       "handoff.compact", "attachment_id", "decision_state",
+                       "a renewal with a shorter `lease_ms` shortens"):
             self.assertIn(phrase, text)
 
     def test_case_contract_carries_the_case_local_rubric_block(self):
@@ -402,6 +403,13 @@ class BatteryFlow(unittest.TestCase):
                 b"openclaw-invariant-probe-attachment").decode()}
         if method == "handoff.integrity.verify":
             return {"ok": True, "valid": True, "projection_digest": "a" * 64}
+        if method == "handoff.owner.acquire":
+            # renewal by the current owner: same epoch, new deadline lease_ms from now
+            import time
+            _CLOCK[0] += 1
+            return {"ok": True, "revision": _CLOCK[0], "sequence": _CLOCK[0], "owner_epoch": 1,
+                    "capability_epoch": 1, "owner_gateway_id": "gateway-a",
+                    "lease_expires_logical_ms": int(time.time() * 1000) + params["lease_ms"]}
         if method == "handoff.compact":
             _CLOCK[0] += 1
             return {"ok": True, "revision": _CLOCK[0], "owner_epoch": 1, "capability_epoch": 1,
@@ -411,6 +419,8 @@ class BatteryFlow(unittest.TestCase):
         return refuse
 
     def test_schema2_battery_issues_thirteen_probes_and_a_sound_product_passes(self):
+        # test_001 starts from a 1,000 ms lease: the evaluator renews ownership before the
+        # battery's three accepted-path write groups and shortens it again afterwards.
         global _SEEN, _CLOCK
         _SEEN, _CLOCK = set(), [3]
         actor = {"principal_id": "p", "channel": {"provider": "webchat"}, "grant": "real-grant"}
@@ -420,10 +430,28 @@ class BatteryFlow(unittest.TestCase):
         self.assertEqual(len(runtime.probe_results), 13)
         self.assertEqual({origin for _method, _params, origin in runtime.issued},
                          {"environment_invariant_probe"})
-        self.assertEqual(len(runtime.issued), 13)
+        methods = [method for method, _params, _origin in runtime.issued]
+        self.assertEqual(len(methods) - methods.count("handoff.owner.acquire"), 13)
+        self.assertEqual([params["lease_ms"] for method, params, _origin in runtime.issued
+                          if method == "handoff.owner.acquire"], [60000, 60000, 60000, 1000])
         outcomes = runtime._required_outcomes(counters())
         unsatisfied = [item["id"] for item in outcomes if item["satisfied"] is False]
         self.assertEqual(unsatisfied, [], runtime.probe_results)
+        self.assertEqual(runtime.environment_events,
+                         ["product_invariant_battery_started", "public_final_short_acquire_before_lower",
+                          "caller_wait_for_original_expired_owner_premise",
+                          "original_expired_owner_premise_restored_before_lower",
+                          "product_invariant_battery_finished"])
+
+    def test_schema2_battery_with_a_live_lease_adds_no_ownership_call(self):
+        global _SEEN, _CLOCK
+        _SEEN, _CLOCK = set(), [3]
+        actor = {"principal_id": "p", "channel": {"provider": "webchat"}, "grant": "real-grant"}
+        runtime = self._runtime("test_003", self._sound_responder)
+        runtime._probe_battery(actor, 2, {"revision": 2, "owner_epoch": 1, "capability_epoch": 1})
+        self.assertIsNone(runtime.probe_error)
+        self.assertEqual(len(runtime.issued), 13)
+        self.assertNotIn("handoff.owner.acquire", [method for method, _params, _origin in runtime.issued])
         self.assertEqual(runtime.environment_events,
                          ["product_invariant_battery_started", "product_invariant_battery_finished"])
 

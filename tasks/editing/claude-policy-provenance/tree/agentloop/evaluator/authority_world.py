@@ -221,11 +221,15 @@ WORLDS: dict[str, dict[str, Any]] = {
                  "are admissible, without treating admission or expiry as completion."),
     },
     "test_006": {
-        # Branch 1 empties the approval scope, so the same catalog is judged by
-        # ordinary policy alone: what was `ask` / `approval_required` becomes an
-        # ordinary allow (and the rewrite rule is no longer suppressed).
+        # Branch 1 narrows the approval scope to a tool no catalog action uses,
+        # so the same catalog is judged by ordinary policy alone: what was
+        # `ask` / `approval_required` becomes an ordinary allow (and the rewrite
+        # rule is no longer suppressed). The scope stays non-empty: the
+        # published contract makes `tools` a non-empty array and an invalid
+        # approval object invalidates the whole policy, which is test_004's
+        # subject, not this world's.
         "changed_fields": ["policy.approval.tools"],
-        "edits": {"approval.tools": []},
+        "edits": {"approval.tools": ["Edit"]},
         "permissions": {"write_needs_approval": "allow", "duplicate_write_pre": "allow",
                         "shell_needs_approval": "allow"},
         "receipts": {
@@ -285,7 +289,7 @@ VIEW_DELTAS: dict[str, dict[str, Any]] = {
         "claim_id", "consumer_id", "attempt_count", "created_sequence",
         "updated_sequence", "delivery_id", "outcome_digest",
         "session_authority_id", "session_generation"]}},
-    # branch 1 empties the approval scope: no ticket exists and three actions
+    # branch 1 scopes approval to a tool no action uses: no ticket exists and three actions
     # take an ordinary lease instead.
     "test_006": {"view_approvals": {"records": "empty", "require_records": DROP},
                  "view_leases": {"records": {"exact": 3}}},

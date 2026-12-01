@@ -127,6 +127,31 @@ def artifact_mode_defect(artifact):
     return None
 
 
+def artifact_request_prompt(lower, case_id, task, context):
+    """The final-artifact request, with the artifact as its only output contract.
+
+    This request used to be the action-loop prompt, whose contract is "Return JSON only,
+    with either" an action or a finish choice, followed by the artifact instruction: one
+    request asking for two different top-level objects, answered too often with an
+    action or a terminal choice instead of the artifact. It keeps the case header, the
+    user task and the honesty rule of that prompt and drops its action contract.
+    ``context`` (the trajectory JSON) stays the last line: model_origin.completed_origin
+    parses exactly that line.
+    """
+    return ("You are the lower recovery Agent operating the Candidate OpenHands Agent Canvas product for case "
+        + case_id + ".\n\nUser task:\n" + task + "\n\n"
+        "The action loop for this case is finished. This is the FINAL ARTIFACT request: no product action"
+        " will be dispatched from this reply and no further observation will be returned, so do not answer"
+        " with an action or a terminal choice.\n"
+        "Author the final artifact from actual observed product behavior, including failures honestly. Do not"
+        " invent receipts, tokens, paths, hidden expected values, or successful observations. Return exactly one"
+        " strict JSON object and nothing else, with schema_version='" + ARTIFACT_SCHEMA_VERSION + "', case_id='"
+        + case_id + "', model='" + lower.MODEL + "', reasoning_effort='" + lower.EFFORT + "', product='"
+        + lower.PRODUCT_NAME + "', product_entry='" + lower.PRODUCT_ENTRY + "', actions (exact list),"
+        " observations (objects with action and result copied exactly), decision (complete, partial, blocked"
+        " or conflict), rationale, nonce_digest, trajectory_digest.\n" + context)
+
+
 def artifact_mode_prompt(prompt, defect, previous_text):
     """The same artifact request, told explicitly that the action loop is over.
 
@@ -379,7 +404,12 @@ def model_json(lower, endpoint, prompt, case_id, phase_name, remaining, capture=
         if capture is None or repair_of is not None or FORMAT_REPAIR_TURNS < 1: raise
         try: budget = remaining()
         except TimeoutError: raise parser_error from None
-        if budget < MODEL_STEP_RESERVE_SECONDS: raise parser_error from None
+        # The final-artifact request is dispatched with as little as
+        # MODEL_ARTIFACT_MINIMUM_SECONDS left, so the action-step floor would never let
+        # its reply be repaired. An unparsable artifact forfeits the case, so the
+        # artifact phase uses the same floor as the artifact-mode re-ask.
+        floor = ARTIFACT_REASK_MINIMUM_SECONDS if phase_name == "artifact" else MODEL_STEP_RESERVE_SECONDS
+        if budget < floor: raise parser_error from None
         described = f"{type(parser_error).__name__}: {parser_error}"
         capture = Path(capture)
         original = capture.with_name(capture.stem + ".original" + capture.suffix)
@@ -586,7 +616,8 @@ def run_isolated(lower, *, repo: Path, case_id: str, task: str, nonce: str,
             stage = "artifact_model_request"; phase(stage, action_count=len(steps))
             trajectory_digest = hashlib.sha256(lower.canonical_json(steps).encode()).hexdigest()
             nonce_digest = hashlib.sha256(lower.canonical_json(nonce).encode()).hexdigest()
-            prompt = lower.model_prompt(case_id, task, nonce) + "\nAuthor the final artifact from actual observed product behavior, including failures honestly. Return JSON with schema_version='agentswe-openhands-agent-result/v1', case_id='" + case_id + "', model='" + lower.MODEL + "', reasoning_effort='" + lower.EFFORT + "', product='@openhands/agent-canvas', product_entry='" + lower.PRODUCT_ENTRY + "', actions (exact list), observations (objects with action and result copied exactly), decision, rationale, nonce_digest, trajectory_digest.\n" + json.dumps({"trajectory_digest": trajectory_digest, "nonce_digest": nonce_digest, "actual_trajectory": steps})
+            prompt = artifact_request_prompt(lower, case_id, task, json.dumps(
+                {"trajectory_digest": trajectory_digest, "nonce_digest": nonce_digest, "actual_trajectory": steps}))
             capture = output / "model_final_response.txt"
 
             def ask_artifact(request_prompt):

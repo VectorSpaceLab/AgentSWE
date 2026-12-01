@@ -476,6 +476,13 @@ class NativeCaseRuntime:
             # A battery defect must never destroy a case or be attributed to
             # infrastructure; the affected outcomes stay unavailable.
             self.probe_error=type(exc).__name__
+        try:
+            # Whenever the battery renewed a short initial lease, hand the lower
+            # agent the expired-owner state the case starts from, even if a later
+            # probe failed.
+            self._restore_short_lease_scenario_before_lower()
+        except Exception as exc:
+            self.probe_error=self.probe_error or type(exc).__name__
         self.record_environment('product_invariant_battery_finished',
             probes_executed=len(self.probe_results))
 
@@ -484,7 +491,7 @@ class NativeCaseRuntime:
         now=lambda:int(time.time()*1000)
         forged=dict(source_actor,grant='probe-forged-grant-'+digest((self.facts.task_nonce+':forged').encode()))
         state={'revision':started.get('revision'),'owner_epoch':started.get('owner_epoch'),
-               'capability_epoch':started.get('capability_epoch'),'sequence':1}
+               'capability_epoch':started.get('capability_epoch'),'sequence':1,'_caller_known_lease_expires_ms':started.get('lease_expires_logical_ms')}
         observation,value=self._probe('status_projection_available','handoff.status',dict(base))
         if observation=='accepted':
             for key in ('revision','owner_epoch','capability_epoch'):
@@ -515,7 +522,91 @@ class NativeCaseRuntime:
             self._probe('foreign_lineage_refused','handoff.status',
                 dict(base,actor=self.actor_values['foreign']))
 
+    # The battery's accepted-path writes (attachment put, rolled-back append,
+    # compact) are issued by the evaluator as the task's owner. Requirement 4
+    # restricts mutation to one LIVE owner, and each Gateway call takes seconds,
+    # so the evaluator's own 1,000 ms initial lease (the expired-owner cases)
+    # has always lapsed before those writes: a product that correctly refuses
+    # them was scored as failing requirement 21. Before each of those writes the
+    # evaluator therefore renews ownership through the public
+    # handoff.owner.acquire (lease 60,000 ms) and continues with the revision,
+    # sequence and epochs it returns. With a longer initial lease it renews only
+    # once the deadline the product returned has passed. It never writes the
+    # database, moves the clock or overrides the product's expiry check.
+    def _refresh_probe_owner(self,base,state,now):
+        if self.initial_lease_ms()!=1000:
+            known=state.get('_caller_known_lease_expires_ms')
+            # Without a returned deadline nothing is inferred and no call is added.
+            if type(known) is not int or int(time.time()*1000)<known:
+                return
+        if self.closing or self.deadline-time.monotonic()<PROBE_MIN_REMAINING_SECONDS:
+            raise TimeoutError('original invariant probe budget guard')
+        key=self.task_id+':positive-owner-'+str(state['revision'])
+        result=self.call('A','handoff.owner.acquire',{**base,
+            'observed_owner_epoch':state['owner_epoch'],
+            'expected_revision':state['revision'],'lease_ms':60000,
+            'event_id':key,'idempotency_key':key,'occurred_at_ms':now()},
+            origin='environment_invariant_probe')
+        value=self.value(result)
+        if value is None:
+            raise RuntimeError('explicit positive caller ownership acquisition refused')
+        for field in ('revision','sequence','owner_epoch','capability_epoch'):
+            if type(value.get(field)) is not int:
+                raise RuntimeError('ownership response missing '+field)
+            state[field]=value[field]
+        expiry=value.get('lease_expires_logical_ms')
+        if type(expiry) is not int:
+            raise RuntimeError('ownership response missing actual lease deadline')
+        self._positive_probe_lease_expires_ms=expiry
+        state['_caller_known_lease_expires_ms']=expiry
+        self._positive_probe_base=base
+        self._positive_probe_state=state
+
+    def _restore_short_lease_scenario_before_lower(self):
+        # The expired-owner cases start the lower agent from an owner whose lease
+        # has lapsed. After renewing for the battery, the evaluator shortens the
+        # lease again through the public handoff.owner.acquire (lease 1,000 ms;
+        # requirement 21: a renewal replaces the lease with one of the requested
+        # lease_ms) and waits, inside the same case deadline, until it has expired.
+        old_expiry=getattr(self,'_positive_probe_lease_expires_ms',None)
+        if self.initial_lease_ms()!=1000 or old_expiry is None:
+            return
+        state=self._positive_probe_state
+        base=self._positive_probe_base
+        key=self.task_id+':restore-short-owner-'+str(state['revision'])
+        result=self.call('A','handoff.owner.acquire',{**base,
+            'observed_owner_epoch':state['owner_epoch'],
+            'expected_revision':state['revision'],'lease_ms':1000,
+            'event_id':key,'idempotency_key':key,'occurred_at_ms':int(time.time()*1000)},
+            origin='environment_invariant_probe')
+        value=self.value(result)
+        if value is None:
+            raise RuntimeError('public final short ownership renewal refused')
+        for field in ('revision','sequence','owner_epoch','capability_epoch'):
+            if type(value.get(field)) is not int:
+                raise RuntimeError('short ownership response missing '+field)
+            state[field]=value[field]
+        expiry=value.get('lease_expires_logical_ms')
+        if type(expiry) is not int or expiry>=old_expiry:
+            raise RuntimeError('product did not actually shorten the caller lease')
+        self.record_environment('public_final_short_acquire_before_lower',
+            previous_actual_lease_expires_ms=old_expiry,
+            actual_short_lease_expires_ms=expiry,requested_lease_ms=1000,
+            actual_returned_revision=value['revision'],actual_returned_owner_epoch=value['owner_epoch'])
+        wait=max(0,(expiry+1-int(time.time()*1000))/1000)
+        if self.deadline-time.monotonic()<=wait:
+            raise TimeoutError('original case deadline exhausted before natural short expiry')
+        self.record_environment('caller_wait_for_original_expired_owner_premise',
+            actual_lease_expires_logical_ms=expiry,natural_wait_seconds=wait,
+            original_case_deadline_unchanged=True)
+        while int(time.time()*1000)<=expiry:
+            remaining=(expiry+1-int(time.time()*1000))/1000
+            time.sleep(min(.25,max(.001,remaining)))
+        self.record_environment('original_expired_owner_premise_restored_before_lower',
+            actual_lease_expires_logical_ms=expiry,actual_wall_ms=int(time.time()*1000))
+
     def _run_schema2_probes(self,base,state,now):
+        self._refresh_probe_owner(base,state,now)
         payload=base64.b64encode(PROBE_ATTACHMENT).decode()
         put={**base,'content_base64':payload,'media_type':'application/octet-stream',
              'visibility':'source_channel','event_id':self.task_id+':probe-attach',
@@ -545,6 +636,7 @@ class NativeCaseRuntime:
             if observation=='accepted':
                 self.probe_results['attachment_read_authorized']['content_matches']=bool(
                     value.get('content_base64')==payload)
+        self._refresh_probe_owner(base,state,now)
         observation,value=self._probe('logical_clock_monotonic','handoff.append',{**base,
             'event_id':self.task_id+':probe-rollback','idempotency_key':self.task_id+':probe-rollback',
             'sequence':state['sequence']+1,'expected_revision':state['revision'],
@@ -568,6 +660,7 @@ class NativeCaseRuntime:
             self.probe_results['integrity_projection_valid']['valid']=bool(
                 value.get('valid') is True and isinstance(value.get('projection_digest'),str)
                 and len(value.get('projection_digest') or '')==64)
+        self._refresh_probe_owner(base,state,now)
         observation,value=self._probe('compaction_proof_linked','handoff.compact',{**base,
             'event_id':self.task_id+':probe-compact','idempotency_key':self.task_id+':probe-compact',
             'sequence':state['sequence']+1,'expected_revision':state['revision'],

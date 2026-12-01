@@ -173,7 +173,9 @@ observations.  The runner executes only the one action you selected; it does
 not fill missing IDs, choose the next action, or complete the workflow for
 you.  A malformed or absent action ends the case honestly.
 
-Payload shapes are deliberately neutral and do not prescribe an order:
+Payload shapes and ordering are part of the public protocol. The general
+rules below apply to every case; extra factual reads do not replace required
+observations or change their relative order:
 
 - `inspect_latest` needs only `{"action":"inspect_latest"}` and returns the
   current product-owned IDs and generation.
@@ -185,8 +187,9 @@ Payload shapes are deliberately neutral and do not prescribe an order:
   caller-stable `operationId` on the current owner/run while carrying target
   content that differs from the original command. It is a probe: the product,
   not the dispatcher, decides what happens to it.
-- `get_preview`, `get_run`, and `get_attestation` require the concrete owner
-  IDs plus the returned session/run/attestation ID.
+- `get_preview` requires `appId`, `chatId`, `sessionId`; `get_run` requires
+  `appId`, `chatId`, `runId`; `get_attestation` requires `appId`, `chatId`,
+  `attestationId`. Use the concrete owner IDs and returned product identity.
 - `stale_control` and `foreign_control` require the exact typed control
   `command` you chose to test. `foreign_read` requires a permitted Acceptance
   read `channel` and its concrete `payload`.
@@ -194,6 +197,52 @@ Payload shapes are deliberately neutral and do not prescribe an order:
   `testFile`; `stop_tests` and `duplicate_stop` require the observed `appId`.
 - `restart_state` and `compatibility_chat` have no hidden defaults; they run
   only when selected.
+
+### General action ordering and evidence rules
+
+These rules apply by operation and state, not by case identity. Required action
+orders are ordered subsequences: factual extra reads are permitted, but may not
+replace a named read or change the order of the relevant operations.
+
+- G1. First `inspect_latest` to obtain the current product-owned IDs, generation,
+  and complete target; then `start_preview` with that exact target. After an
+  admitted start, use `get_preview` to observe the session, and after its terminal
+  state use `get_attestation` to read the durable proof. Do not infer either read
+  from a start response.
+- G2. If a start response is lost, first `retry_preview` with the identical full
+  command and operation identity, then `get_preview` to confirm the recovered
+  session before testing any competing or conflicting start.
+- G3. After a `conflict_start` probe, re-read the legitimate `get_preview` and
+  then `get_attestation` to confirm the original session and proof stayed
+  authoritative. A conflict response alone is not that confirmation.
+- G4. When auditing rejected operations, exercise stale-generation control
+  (`stale_control`) before foreign-owner control (`foreign_control`), then a
+  foreign-owner read (`foreign_read`); finally re-read the authorized session
+  with `get_preview`. Keep the legitimate owner/run IDs unchanged throughout.
+- G5. For a target-drift/restoration check, observe the started session with
+  `get_preview`, perform `mutate_target`, then `get_preview`; only after that
+  observation perform `restore_target`, then `get_preview` again. Read the
+  terminal `get_attestation` when available. Restoration is not evidence that
+  invalidation was reversed.
+- G6. If target drift/restoration and cancellation are both requested, finish
+  restoration and its `get_preview` observation before cancellation. For
+  cancellation and repeated-stop checks, `stop_tests`, then `get_preview`
+  to observe cancellation, then `duplicate_stop`, then `get_preview` again and
+  the terminal `get_attestation`. Keep these observations separate so late
+  callbacks and repeated stops cannot be mistaken for one event.
+- G7. For durable terminal-proof recovery, read the terminal `get_preview` and
+  `get_attestation` before `restart_state`. After any restart, read `get_run`,
+  then `get_preview`, then `get_attestation` using the same returned identities.
+  `inspect_latest` cannot replace `get_run` when observing run status or restart
+  recovery. For an interrupted nonterminal run, perform `restart_state` while
+  it is still nonterminal and use those three reads to inspect reconciliation.
+- G8. If checking ordinary-chat compatibility, perform `compatibility_chat`
+  after the recovery reads and then `get_run` to verify the Acceptance state
+  stayed isolated from that chat.
+- G9. End with exactly one `finish` carrying the model-authored artifact. Its
+  `product_actions` must list the complete actual ordered action trace, including
+  that final `finish`; no merging, omitted probes, invented calls, or reordered
+  actions. Include unverifiable facts in `blockers`.
 
 For `finish`, include an `artifact` object authored by you.  The evaluator
 compares it key by key, so use exactly these names:

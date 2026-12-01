@@ -173,6 +173,22 @@ def _tokens(query):
     return [token for token in re.split(r"[^\w]+", _normalize(query)) if token]
 
 
+def _record_tokens(item):
+    """Whole normalized tokens of one index record's title, headings and text.
+
+    A heading may be a plain string or an object (text/anchor/offset); only its
+    string values are record text, never its key names.
+    """
+    parts = [str(item.get("title") or "")]
+    for heading in (item.get("headings") if isinstance(item.get("headings"), list) else []):
+        if isinstance(heading, dict):
+            parts.extend(value for value in heading.values() if isinstance(value, str))
+        else:
+            parts.append(str(heading))
+    parts.append(str(item.get("text") or ""))
+    return set(_tokens(" ".join(parts)))
+
+
 def _stale_kind_matches(actual, expected):
     normalized = re.sub(r"[^a-z0-9]+", "-", str(actual).lower()).strip("-")
     return any(part in normalized for part in STALE_KIND_ALIASES.get(expected, (expected,)))
@@ -494,7 +510,7 @@ def search_assertions(collector, repo, spec, report):
                   and "openwiki:example" not in serialized,
                   "records=%d reserved_absent=%s partial_residue=%s" % (len(documents), reserved_absent, partial))
 
-    searchable = {}
+    searchable, record_tokens = {}, {}
     for item in documents:
         if not isinstance(item, dict):
             continue
@@ -502,6 +518,14 @@ def search_assertions(collector, repo, spec, report):
         searchable[str(item.get("path"))] = _normalize(
             " ".join([str(item.get("title") or ""), " ".join(str(x) for x in headings),
                       str(item.get("text") or "")]))
+        record_tokens[str(item.get("path"))] = _record_tokens(item)
+    # A stale-term probe asks whether the text this change removed or rewrote is
+    # still indexed (input/03 "Stale index removal"): a record still answers the
+    # query only when it holds every query token as a whole token, the way the
+    # search command matches tokens -- "id" is not a token of "identifiers".
+    # Pages the case declares unaffected keep their bytes by requirement, so
+    # their text is never text this change removed and they are not probed.
+    unaffected = {str(x) for x in (spec.get("unaffected_pages") or [])}
     answerable, stale_free = True, True
     answer_detail, stale_detail = [], []
     for query_spec in (spec.get("search_queries") or []):
@@ -520,14 +544,17 @@ def search_assertions(collector, repo, spec, report):
                     answer_detail.append("%s misses %r" % (path, query_spec.get("query")))
         else:
             # A query the case expects to return nothing is a stale-term probe:
-            # after this generation no indexed record may still carry that text.
-            for path, body in searchable.items():
-                if all(token in body for token in tokens):
+            # after this generation no record of a page this change touched may
+            # still carry that text.
+            for path, held in record_tokens.items():
+                if path in unaffected:
+                    continue
+                if all(token in held for token in tokens):
                     stale_free = False
                     stale_detail.append("%s still indexes %r" % (path, query_spec.get("query")))
         for path in forbidden_paths:
-            body = searchable.get(path)
-            if body is not None and all(token in body for token in tokens):
+            held = record_tokens.get(path)
+            if held is not None and all(token in held for token in tokens):
                 stale_free = False
                 stale_detail.append("%s still indexes forbidden %r" % (path, query_spec.get("query")))
     collector.add("search_query_terms_indexed", answerable, "; ".join(answer_detail) or "all query tokens indexed")

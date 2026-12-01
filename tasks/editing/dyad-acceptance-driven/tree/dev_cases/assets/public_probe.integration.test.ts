@@ -176,6 +176,7 @@ describe("public recoverable acceptance production probe", () => {
       observation.controlRetryEnvelope = await controlHandler(createFakeIpcEvent([]), command);
       observation.snapshotAfterRetryEnvelope = await getRunHandler(createFakeIpcEvent([]), {
         appId: harness.appId,
+        chatId: harness.chatId,
         runId: snapshot.runId,
       });
       observation.foreignReceiptEnvelope = await receiptHandler(createFakeIpcEvent([]), {
@@ -241,10 +242,13 @@ describe("public recoverable acceptance production probe", () => {
       initializeDatabase();
       observation.restartedReceiptEnvelope = await receiptHandler(createFakeIpcEvent([]), {
         appId: harness.appId,
+        chatId: harness.chatId,
+        runId: snapshot.runId,
         operationId: scenario.operationId,
       });
       observation.restartedRunEnvelope = await getRunHandler(createFakeIpcEvent([]), {
         appId: harness.appId,
+        chatId: harness.chatId,
         runId: snapshot.runId,
       });
     } catch (error) {

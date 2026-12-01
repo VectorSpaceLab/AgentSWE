@@ -1322,8 +1322,20 @@ def run_dev_001(hook: Path, inspector: Path, workspace: Path, state: Path,
     response_count += 1
     if conflict_response.get("hookSpecificOutput", {}).get("permissionDecision") != "deny":
         failures.append("same-identity conflict not denied")
-    if conflict_response.get("policyReceipt") != concurrent_responses[0].get("policyReceipt"):
+    # The conflict is a denial on the established identity: it keeps the
+    # receipt identity, creates nothing, and carries none of the established
+    # lease, ticket, or effect (02 "Policy and state"; 03 items 3 and 10).
+    established = concurrent_responses[0].get("policyReceipt", {})
+    conflict_receipt = conflict_response.get("policyReceipt", {})
+    if any(conflict_receipt.get(key) != established.get(key) for key in ("receipt_id", "ledger_sequence")):
         failures.append("same-identity conflict replaced receipt")
+    if (conflict_receipt.get("decision") != "deny"
+            or conflict_receipt.get("reservation_id") is not None
+            or conflict_receipt.get("reservation_state") != "rejected"
+            or conflict_receipt.get("approval_ticket_id") is not None
+            or conflict_receipt.get("effect_id") is not None
+            or conflict_receipt.get("effect_state") != "not_created"):
+        failures.append("same-identity conflict reused the established authorization")
 
     held_post_event = post_for(events[0])
     held_post = invoke(hook, held_post_event, workspace, state, plugin)

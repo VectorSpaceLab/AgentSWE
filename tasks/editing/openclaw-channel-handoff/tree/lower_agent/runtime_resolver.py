@@ -24,8 +24,11 @@ def sha256_file(path: Path) -> str:
 
 
 def _version(executable: Path, flag: str) -> str:
+    # The pinned pnpm is a `#!/usr/bin/env node` script: run it with the pinned node next to it,
+    # not with whatever node (if any) the caller's PATH holds.
+    env = {**os.environ, "PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")}
     result = subprocess.run(
-        [str(executable), flag], capture_output=True, text=True, check=False, timeout=20
+        [str(executable), flag], capture_output=True, text=True, check=False, timeout=20, env=env
     )
     if result.returncode != 0:
         raise RuntimeError(f"{executable} {flag} failed: {result.stderr[-500:]}")

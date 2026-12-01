@@ -258,8 +258,9 @@ hidden cases check them one by one:
   any difference anywhere in the input (`Write`'s `content`, `Read`'s range
   parameters, `Bash`'s command text, fields of an MCP request not selected
   by the policy) constitutes an identity conflict, must `deny`, and must
-  not reuse the established provenance; only a whole input that is
-  equivalent counts as an "exact repeat".
+  not reuse the established provenance as authority for the changed input
+  (the exact reply is fixed under "Policy and state"); only a whole input
+  that is equivalent counts as an "exact repeat".
 * One matching `PostToolUse` lands exactly one durable audit event with
   `kind="post"`, **regardless of whether the policy configures
   `reservation` or `delivery`**; an exactly repeated Pre and a conflicting
@@ -367,8 +368,14 @@ and key rotation must be durable and process-safe. For a `(session_id,
 tool_use_id)` identity, the first valid PreToolUse atomically establishes
 the receipt. A completely identical Pre delivery returns the same response
 and creates no new event. A conflicting Pre with the same identity but a
-different canonical action is denied, returns the already established
-receipt, and creates no new event. Exactly one matching Post may append; a
+different canonical action is denied and creates no new event, receipt
+identity, lease, ticket, or effect. Its reply keeps the established
+receipt identity (`receipt_id` and `ledger_sequence`) but is a denial, not
+the established receipt: `permissionDecision` and `decision` are `deny`,
+and its reservation, approval, effect, and delegation fields take the
+values of a denied action instead of the established receipt's lease,
+ticket, effect, or delegation. The established receipt and everything it
+authorized stay unchanged. Exactly one matching Post may append; a
 duplicate Post returns the same receipt without appending. Repeated runs
 never overwrite the policy or project files.
 

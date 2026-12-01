@@ -505,7 +505,7 @@ describe("model-selected Dyad Acceptance scenario", () => {
         if (!sameId(request.appId, binding.app_id) || request.runId !== binding.run_id) {
           throw new Error("run read did not use the observed owner/run IDs");
         }
-        return invoke("acceptance:get-run", { appId: request.appId, runId: request.runId });
+        return invoke("acceptance:get-run", { appId: request.appId, chatId: request.chatId, runId: request.runId });
       }
       case "get_attestation": {
         requireCurrentOwnership(request);
@@ -535,7 +535,7 @@ describe("model-selected Dyad Acceptance scenario", () => {
             stable: JSON.stringify(again) === JSON.stringify(result),
           });
           const gate = await probeRead("acceptance:get-run", {
-            appId: request.appId, runId: binding.run_id,
+            appId: request.appId, chatId: binding.chat_id, runId: binding.run_id,
           });
           // Only a successful typed envelope counts as a readable snapshot: a
           // missing handler or a throwing read is an unmet obligation, not a

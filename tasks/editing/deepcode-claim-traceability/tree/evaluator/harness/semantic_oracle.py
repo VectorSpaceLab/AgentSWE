@@ -1033,6 +1033,162 @@ def round_two_observations(case_id, persisted):
     }
 
 
+def _sqlite_product_state(root, label):
+    """Decode bounded product-owned SQLite stores; never execute product code or SQL from data."""
+    import sqlite3
+    entries = []
+    if not root.is_dir() or root.is_symlink():
+        return entries
+    schema = {
+        "operations": ("scope", "surface", "operation_id", "body", "response", "exit_code", "error_code"),
+        "records": ("scope", "kind", "key", "value"),
+        "events": ("scope", "sequence", "value"),
+        "chains": ("scope", "event_count", "head_hash"),
+    }
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(root)
+        entry = {"root": label, "relative_path": str(relative)}
+        # Narration remains excluded even when a captured file imitates a store schema.
+        if _driver_narration_path(entry):
+            continue
+        if any((root / Path(*relative.parts[:i])).is_symlink()
+               for i in range(1, len(relative.parts) + 1)):
+            continue
+        if path.stat().st_size > 512000:
+            continue
+        with path.open("rb") as stream:
+            if stream.read(16) != b"SQLite format 3\x00":
+                continue
+        # Uncheckpointed sidecars are not an immutable standalone database snapshot.
+        if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-journal")):
+            continue
+        connection = None
+        try:
+            connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            definitions = dict(connection.execute(
+                "SELECT name, type FROM sqlite_master WHERE name IN ('operations','records','events','chains')"))
+            if any(definitions.get(name) != "table" for name in schema):
+                continue
+            if any(tuple(row[1] for row in connection.execute('PRAGMA table_info("' + name + '")'))
+                   != columns for name, columns in schema.items()):
+                continue
+            stores = {}
+            def scoped(scope):
+                parts = json.loads(scope)
+                if not (isinstance(parts, list) and len(parts) == 2
+                        and all(isinstance(part, str) and part for part in parts)):
+                    raise ValueError("invalid scope")
+                return parts
+            for scope, surface, operation_id, body, response, exit_code, error_code in connection.execute(
+                    "SELECT scope,surface,operation_id,body,response,exit_code,error_code FROM operations ORDER BY scope,surface,operation_id"):
+                tenant, project = scoped(scope)
+                body, response = json.loads(body), json.loads(response)
+                if not (isinstance(body, dict) and isinstance(response, dict)
+                        and isinstance(surface, str) and surface and isinstance(operation_id, str) and operation_id
+                        and body.get("operation_id") == operation_id == response.get("operation_id")
+                        and isinstance(body.get("action"), str) and body["action"] == response.get("action")
+                        and body.get("tenant_id") == response.get("tenant_id") == tenant
+                        and body.get("project_id") == response.get("project_id") == project
+                        and type(response.get("accepted")) is bool and type(exit_code) is int
+                        and ((response["accepted"] and exit_code == 0)
+                             or (not response["accepted"] and exit_code != 0))):
+                    raise ValueError("invalid receipt identity/outcome")
+                error = response.get("error")
+                code = error.get("code") if isinstance(error, dict) else None
+                if response["accepted"]:
+                    if error_code is not None or code is not None:
+                        raise ValueError("accepted receipt carries error")
+                elif not (isinstance(code, str) and code and code == error_code):
+                    raise ValueError("refusal lacks stable matching code")
+                store = stores.setdefault(scope, {"operations": {}, "events": []})
+                key = json.dumps([surface, operation_id], separators=(",", ":"))
+                store["operations"][key] = {"operation_id": operation_id, "request": body,
+                    "response": response, "exit_code": exit_code, "error_code": error_code}
+            for scope, kind, key, raw in connection.execute("SELECT scope,kind,key,value FROM records ORDER BY scope,kind,key"):
+                tenant, project = scoped(scope)
+                value = json.loads(raw)
+                # Separate mutable state records stay separate: no inferred joins or facts.
+                if kind not in ("revision", "revision_state", "plan", "run") or not isinstance(value, dict):
+                    continue
+                if any(value.get(field, expected) != expected
+                       for field, expected in (("tenant_id", tenant), ("project_id", project))):
+                    raise ValueError("record scope mismatch")
+                table = {"revision": "revisions", "revision_state": "revision_states", "plan": "plans", "run": "runs"}[kind]
+                identity_key = {"revision": "revision_id", "plan": "plan_id", "run": "run_id"}.get(kind)
+                if identity_key and value.get(identity_key) != key:
+                    raise ValueError("record identity mismatch")
+                stores.setdefault(scope, {"operations": {}, "events": []}).setdefault(table, {})[key] = value
+            for scope, sequence, raw in connection.execute("SELECT scope,sequence,value FROM events ORDER BY scope,sequence"):
+                tenant, project = scoped(scope)
+                event = json.loads(raw)
+                store = stores.setdefault(scope, {"operations": {}, "events": []})
+                events = store["events"]
+                if not (isinstance(event, dict) and type(sequence) is int
+                        and sequence == event.get("sequence") == len(events) + 1
+                        and event.get("tenant_id") == tenant and event.get("project_id") == project
+                        and event.get("prev_hash") == (events[-1]["hash"] if events else "")
+                        and isinstance(event.get("kind"), str) and isinstance(event.get("operation_id"), str)):
+                    raise ValueError("invalid ledger identity/sequence")
+                content = {key: value for key, value in event.items() if key != "hash"}
+                digest = hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+                if digest != event.get("hash"):
+                    raise ValueError("invalid ledger hash")
+                events.append(event)
+            heads = {scope: (count, head) for scope, count, head in connection.execute("SELECT scope,event_count,head_hash FROM chains")}
+            for scope, store in stores.items():
+                events = store["events"]
+                if events and heads.get(scope) != (len(events), events[-1]["hash"]):
+                    raise ValueError("invalid ledger head")
+                if not events and scope in heads and heads[scope] != (0, ""):
+                    raise ValueError("ledger head without events")
+                entries.append({**entry, "relative_path": str(relative) + "#scope=" + scope,
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "value": store,
+                    "provenance": "read-only decoded product SQLite tables; exact persisted receipt/event values, no product execution"})
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+            # Reject this entire malformed database, including any earlier decoded scopes.
+            entries = [item for item in entries if item.get("relative_path", "").split("#scope=", 1)[0] != str(relative)]
+        finally:
+            if connection is not None:
+                connection.close()
+    return _without_store_copies(entries)
+
+
+def _without_store_copies(entries):
+    """One hash-chained ledger is one store: drop decoded databases that are copies of another.
+
+    A copy of the product's database (for example one the lower agent saved before a tamper
+    probe) repeats the same chain, so counting both made every event hash appear twice. For
+    each scope, a database whose non-empty ledger is equal to, or a prefix of, another decoded
+    database's ledger is an earlier copy of that store and is not observed again. The longer
+    chain stays; for equal chains, the database with more persisted receipts (refusals write
+    receipts but no events), then the first path. Databases without ledger events are never
+    merged.
+    """
+    def chain(entry):
+        return tuple(event["hash"] for event in entry["value"]["events"])
+
+    def scope(entry):
+        return entry["relative_path"].split("#scope=", 1)[1]
+
+    def rank(entry, position):
+        return (len(chain(entry)), len(entry["value"]["operations"]), -position)
+
+    kept = []
+    for index, entry in enumerate(entries):
+        mine = chain(entry)
+        copy = bool(mine) and any(
+            other is not entry and scope(other) == scope(entry) and chain(other)[:len(mine)] == mine
+            and rank(other, position) > rank(entry, index)
+            for position, other in enumerate(entries))
+        if not copy:
+            kept.append(entry)
+    return kept
+
+
 def observe(case_id: str, *, project: Path, workspace: Path, home: Path) -> dict:
     expected = expected_science(case_id, project)
     name = CASE_SPECS[case_id]["artifact"]
@@ -1079,6 +1235,8 @@ def observe(case_id: str, *, project: Path, workspace: Path, home: Path) -> dict
             except (OSError,ValueError): value={"invalid_json":True}
             observed.append({"root":"workspace" if root.parent==workspace else "product_home", "relative_path":str(path.relative_to(root)),
                 "sha256":hashlib.sha256(path.read_bytes()).hexdigest(), "value":value})
+    observed.extend(_sqlite_product_state(workspace / ".deepcode", "workspace"))
+    observed.extend(_sqlite_product_state(home, "product_home"))
     return {"schema_version":"deepcode-semantic-oracle/v1", "case_id":case_id, "candidate_visible":False,
         "expected_scientific_facts":expected, "expected_product_invariants":INVARIANTS[case_id], "actual_scientific_artifact":payload,
         "scientific_assertion_comparisons":comparisons, "observed_scientific_outputs":scientific_outputs,

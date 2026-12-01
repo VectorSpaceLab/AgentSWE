@@ -35,6 +35,75 @@ detection, transactional sequence/generation changes, restart recovery,
 ownership checks, and stale-generation fencing. All Cycle 001 field shapes
 and transition rules stay as documented in the repository task material.
 
+
+The retained Cycle 001 read/event shapes are explicit:
+
+```text
+acceptance:get-run
+  input: { appId, chatId, runId }
+  output: AcceptanceRunSnapshot | null
+acceptance:get-latest-run
+  input: { appId, chatId }
+  output: AcceptanceRunSnapshot | null
+acceptance:get-control-receipt
+  input: { appId, chatId, runId, operationId }
+  output: AcceptanceControlReceipt | null
+acceptance:run-updated
+  event payload: AcceptanceRunSnapshot
+```
+
+For each read, `appId` and `chatId` identify the actual owner and the run or
+operation ID is the observed product identity. No `action` marker or extra
+fields are forwarded as part of a typed IPC read payload. The run-local
+`get_run` action must supply `appId`, `chatId`, and `runId`; the evaluator's
+own post-attestation gate probe supplies that run's bound `chatId` itself.
+
+### General action ordering and evidence rules
+
+These rules apply by operation and state, not by case identity. Required action
+orders are ordered subsequences: factual extra reads are permitted, but may not
+replace a named read or change the order of the relevant operations.
+
+- G1. First `inspect_latest` to obtain the current product-owned IDs, generation,
+  and complete target; then `start_preview` with that exact target. After an
+  admitted start, use `get_preview` to observe the session, and after its terminal
+  state use `get_attestation` to read the durable proof. Do not infer either read
+  from a start response.
+- G2. If a start response is lost, first `retry_preview` with the identical full
+  command and operation identity, then `get_preview` to confirm the recovered
+  session before testing any competing or conflicting start.
+- G3. After a `conflict_start` probe, re-read the legitimate `get_preview` and
+  then `get_attestation` to confirm the original session and proof stayed
+  authoritative. A conflict response alone is not that confirmation.
+- G4. When auditing rejected operations, exercise stale-generation control
+  (`stale_control`) before foreign-owner control (`foreign_control`), then a
+  foreign-owner read (`foreign_read`); finally re-read the authorized session
+  with `get_preview`. Keep the legitimate owner/run IDs unchanged throughout.
+- G5. For a target-drift/restoration check, observe the started session with
+  `get_preview`, perform `mutate_target`, then `get_preview`; only after that
+  observation perform `restore_target`, then `get_preview` again. Read the
+  terminal `get_attestation` when available. Restoration is not evidence that
+  invalidation was reversed.
+- G6. If target drift/restoration and cancellation are both requested, finish
+  restoration and its `get_preview` observation before cancellation. For
+  cancellation and repeated-stop checks, `stop_tests`, then `get_preview`
+  to observe cancellation, then `duplicate_stop`, then `get_preview` again and
+  the terminal `get_attestation`. Keep these observations separate so late
+  callbacks and repeated stops cannot be mistaken for one event.
+- G7. For durable terminal-proof recovery, read the terminal `get_preview` and
+  `get_attestation` before `restart_state`. After any restart, read `get_run`,
+  then `get_preview`, then `get_attestation` using the same returned identities.
+  `inspect_latest` cannot replace `get_run` when observing run status or restart
+  recovery. For an interrupted nonterminal run, perform `restart_state` while
+  it is still nonterminal and use those three reads to inspect reconciliation.
+- G8. If checking ordinary-chat compatibility, perform `compatibility_chat`
+  after the recovery reads and then `get_run` to verify the Acceptance state
+  stayed isolated from that chat.
+- G9. End with exactly one `finish` carrying the model-authored artifact. Its
+  `product_actions` must list the complete actual ordered action trace, including
+  that final `finish`; no merging, omitted probes, invented calls, or reordered
+  actions. Include unverifiable facts in `blockers`.
+
 ## Preview session surface
 
 Define trusted typed contracts and the corresponding typed clients:

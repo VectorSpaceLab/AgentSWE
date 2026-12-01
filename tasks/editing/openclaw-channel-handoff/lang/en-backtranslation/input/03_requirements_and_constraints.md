@@ -116,6 +116,12 @@
     rather than drive it. The product must answer them by the published
     semantics:
     - `handoff.status` returns a bounded current projection;
+    - the evaluator may call `handoff.owner.acquire` from the task's owner
+      gateway around the schema-2 writes below (a renewal before expiry, a
+      takeover at or after it) and continue with the revision, sequence and
+      epochs it returns; a renewal replaces the lease with one of the
+      requested `lease_ms`, so a renewal with a shorter `lease_ms` shortens
+      the lease;
     - a never-issued grant, an unknown RPC field, a stale
       `expected_revision`, and a `handoff.delivery.enqueue` with
       `intent:"internal_control"` paired with `visibility:"principal"` must
