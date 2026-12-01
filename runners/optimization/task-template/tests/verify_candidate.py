@@ -30,6 +30,11 @@ def main() -> int:
     evidence = json.loads(args.candidate_evidence.read_text()) if args.candidate_evidence.is_file() else {}
     if evidence.get("case_id") != args.case_id:
         infrastructure_errors.append("trusted candidate evidence case id mismatch")
+    candidate_uid = evidence.get("candidate_uid")
+    if not isinstance(candidate_uid, int) or isinstance(candidate_uid, bool) or candidate_uid <= 0:
+        infrastructure_errors.append("candidate did not run as an unprivileged user")
+    if evidence.get("candidate_processes_terminated") is not True:
+        infrastructure_errors.append("candidate processes were not all terminated before the evidence was written")
     if evidence.get("exit_code") != 0:
         agent_errors.append("candidate harness exited nonzero")
     if evidence.get("timed_out") is True:

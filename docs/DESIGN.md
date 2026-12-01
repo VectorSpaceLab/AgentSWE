@@ -30,6 +30,13 @@ by `result` or `stop` when no other Editing run in the home is live; the lower-a
 it, edited products and lower agents receive placeholders, and the Builder's Codex receives the key itself in a
 tmpfs `auth.json` for the Builder session, as in the paper's Editing protocol (`docs/ENV.md`, "Where the keys are").
 
+An Optimization Candidate run (`runners/optimization/task-template`) executes the frozen submission's
+`run_harness.py` on one case. It runs as the unprivileged user `nobody` (no new privileges) on an internal Docker
+network whose bridge has no host address, so it reaches neither the internet nor the host; a BrowseComp Candidate
+reaches only its resource broker. When it ends, every process of that user is killed before the execution evidence is
+written, as root, into `/logs/artifacts/candidate_evidence`, a directory the Candidate cannot write, and the host
+reads the evidence only from there.
+
 ## Images and environments
 
 Base images are referenced on docker.io by digest. Local tags live under `agentswe-os/`. Trusted

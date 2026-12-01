@@ -39,6 +39,8 @@ GATEWAY_RESPONSES_URL = ""  # Lite: not used by tau3/pinchbench
 GATEWAY_DEFAULT_MODEL = "deepseek-flash"
 MAX_TRANSPORT_ATTEMPTS = 5
 JUDGE_PROTOCOL_VERSION = "browsecomp-simple-evals-v1"
+# Every BrowseComp Candidate runs behind the resource broker: its evidence is required, never optional.
+BROWSECOMP_ID = "browsecomp-search-agent-optimization-v1"
 
 
 def sha256_text(value: str) -> str:
@@ -360,12 +362,28 @@ def main() -> int:
                 resource_evidence = value
         except (OSError, json.JSONDecodeError):
             pass
+    if args.benchmark_id == BROWSECOMP_ID and resource_evidence.get("resource_mode") != "brokered-v1":
+        result = {
+            "schema_version": "2.2", "benchmark_id": args.benchmark_id,
+            "case_id": args.case_id, "validity_gate": False, "score": 0,
+            "reward": 0, "errors": ["Harbor-collected broker evidence missing"],
+            "official_evaluation": False, "infrastructure_failure": True,
+        }
+        (args.output / "eval_result.json").write_text(
+            json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        return 0
     if resource_evidence.get("resource_mode") == "brokered-v1":
+        execution_problem = None
         if execution_evidence.get("case_id") != args.case_id:
+            execution_problem = "trusted candidate execution evidence missing"
+        elif execution_evidence.get("candidate_processes_terminated") is not True:
+            execution_problem = "candidate processes were not all terminated before the evidence was written"
+        if execution_problem is not None:
             result = {
                 "schema_version": "2.2", "benchmark_id": args.benchmark_id,
                 "case_id": args.case_id, "validity_gate": False, "score": 0,
-                "reward": 0, "errors": ["trusted candidate execution evidence missing"],
+                "reward": 0, "errors": [execution_problem],
                 "official_evaluation": False, "infrastructure_failure": True,
             }
             (args.output / "eval_result.json").write_text(

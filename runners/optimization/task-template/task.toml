@@ -8,7 +8,11 @@ authors = [{ name = "AgentSWE Harbor Adapter" }]
 
 [agent]
 timeout_sec = 960.0
+# run_candidate.py starts as root only to run the Candidate as an unprivileged user and to kill every
+# process of that user before it writes the execution evidence.
 user = "root"
+# Harbor adds no egress control of its own here: the adapter attaches the Candidate to an
+# evaluator-created internal Docker network with no route out (BrowseComp: only the resource broker).
 network_mode = "public"
 
 [verifier]

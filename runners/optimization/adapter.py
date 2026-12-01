@@ -337,6 +337,12 @@ def compose_ipam_network(subnet: str) -> dict[str, Any]:
     return {"ipam": {"config": [{"subnet": str(parsed)}]}}
 
 
+# An --internal network has no route out, but Docker still gives the host an address on its bridge, so a
+# container reaches every host service that listens on all interfaces (a local proxy included). Without that
+# address the containers on the network reach only each other.
+INHIBIT_IPV4_OPTION = "com.docker.network.bridge.inhibit_ipv4"
+
+
 def provision_compose_network(
     *, network_key: str, ordinal: int, subnet: str, internal: bool = False
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -392,7 +398,7 @@ def provision_compose_network(
                 "--subnet", subnet,
             ]
             if internal:
-                command.append("--internal")
+                command.extend(["--internal", "--opt", f"{INHIBIT_IPV4_OPTION}=true"])
             command.append(name)
             try:
                 completed = subprocess.run(
@@ -423,12 +429,18 @@ def provision_compose_network(
     actual_subnets = {
         row.get("Subnet") for row in details.get("IPAM", {}).get("Config", [])
     }
-    if subnet not in actual_subnets or bool(details.get("Internal")) != internal:
+    host_address_inhibited = (details.get("Options") or {}).get(INHIBIT_IPV4_OPTION) == "true"
+    if (
+        subnet not in actual_subnets
+        or bool(details.get("Internal")) != internal
+        or (internal and not host_address_inhibited)
+    ):
         raise RuntimeError(f"compose network contract mismatch: {name}")
     evidence = {
         "name": name,
         "subnet": subnet,
         "internal": internal,
+        "host_address_inhibited": host_address_inhibited,
         "created": created,
         "create_attempts": create_attempts,
         "create_timeouts": create_timeouts,
@@ -1007,8 +1019,10 @@ def stage_candidate_task(*, benchmark_id: str, benchmark: Path, candidate: Path,
         )
         verifier_network = verifier
     else:
+        # The Candidate only writes an agent specification here; the trusted controller runs it later
+        # through its own broker. Its network is internal: no route to the internet or the host.
         environment, environment_row = provision_compose_network(
-            network_key=network_key, ordinal=0, subnet=subnets[0]
+            network_key=network_key, ordinal=0, subnet=subnets[0], internal=True
         )
         verifier, verifier_row = provision_compose_network(
             network_key=network_key, ordinal=1, subnet=subnets[1]
@@ -1453,6 +1467,51 @@ def run_osworld_native(
         return dict(executor.map(run_case, cases))
 
 
+# Written by run_candidate.py as root after every Candidate process is gone, in a directory the Candidate cannot write.
+CANDIDATE_EVIDENCE = "artifacts/logs/artifacts/candidate_evidence/candidate_evidence.json"
+# Names the host adds to the Candidate output from trusted sources; the Candidate's own copies are never used.
+TRUSTED_OUTPUT_NAMES = ("resource_evidence.json", "candidate_execution_evidence.json")
+
+
+def candidate_execution_problem(trial: Path, case_id: str) -> str | None:
+    """Why the trial's execution evidence cannot be trusted, or None when it can."""
+    path = trial / CANDIDATE_EVIDENCE
+    if path.is_symlink() or not path.is_file():
+        return "trusted candidate execution evidence missing"
+    try:
+        evidence = read_json(path)
+    except (OSError, ValueError):
+        return "trusted candidate execution evidence unreadable"
+    if not isinstance(evidence, dict) or evidence.get("case_id") != case_id:
+        return "trusted candidate execution evidence case id mismatch"
+    if evidence.get("candidate_processes_terminated") is not True:
+        return "candidate processes were not all terminated before the evidence was written"
+    return None
+
+
+def clean_candidate_output(candidate_output: Path) -> None:
+    """Drop what the host must not take from the Candidate: its copies of trusted names and every symlink.
+
+    A symlink would be resolved on the host when the output is staged for Eval or read by a controller.
+    """
+    if candidate_output.is_symlink():
+        candidate_output.unlink()
+        candidate_output.mkdir()
+    if not candidate_output.is_dir():
+        return
+    for name in TRUSTED_OUTPUT_NAMES:
+        target = candidate_output / name
+        if target.is_dir() and not target.is_symlink():
+            shutil.rmtree(target)
+        elif os.path.lexists(target):
+            target.unlink()
+    for current, dirs, files in os.walk(candidate_output):
+        for name in dirs + files:
+            full = Path(current) / name
+            if full.is_symlink():
+                full.unlink()
+
+
 def collect_candidate(job: Path, cases: tuple[str, ...], candidate_digest: str) -> dict[str, Any]:
     result = read_json(job / "result.json")
     stats = result.get("stats", {})
@@ -1476,14 +1535,23 @@ def collect_candidate(job: Path, cases: tuple[str, ...], candidate_digest: str) 
                 "exception": exception_message,
             })
         raise RuntimeError(f"Candidate Harbor infrastructure failure: {failures}")
+    untrusted = []
+    for case_id in cases:
+        trial = next(p for p in job.iterdir() if p.is_dir() and p.name.startswith(case_id + "__"))
+        problem = candidate_execution_problem(trial, case_id)
+        if problem is not None:
+            untrusted.append({"case_id": case_id, "trial": trial.name, "exception": problem})
+    if untrusted:
+        raise RuntimeError(f"Candidate Harbor infrastructure failure: {untrusted}")
     values = []
     for case_id in cases:
         trial = next(p for p in job.iterdir() if p.is_dir() and p.name.startswith(case_id + "__"))
         sidecar_evidence = trial / "artifacts/browsecomp_broker/resource_evidence.json"
         candidate_output = trial / "artifacts/logs/artifacts/candidate_output"
+        clean_candidate_output(candidate_output)
         if sidecar_evidence.is_file() and candidate_output.is_dir():
             shutil.copy2(sidecar_evidence, candidate_output / "resource_evidence.json")
-        execution_evidence = trial / "artifacts/logs/artifacts/candidate_run/candidate_evidence.json"
+        execution_evidence = trial / CANDIDATE_EVIDENCE
         if execution_evidence.is_file() and candidate_output.is_dir():
             shutil.copy2(execution_evidence, candidate_output / "candidate_execution_evidence.json")
         contract = read_json(trial / "verifier/score_contract.json")
