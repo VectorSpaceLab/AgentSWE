@@ -39,10 +39,11 @@ class EvalRequestError(RuntimeError):
         self.body = body  # its error body (at most ERROR_BODY_LIMIT bytes) for a 4xx
 
 
-# A judge reports an infrastructure failure in prose only with the standalone token
-# INFRASTRUCTURE_ERROR or INFRASTRUCTURE_INVALID (any case, no letter, digit or underscore on
-# either side). Prose such as "evaluator-side infrastructure errors" and longer identifiers such
-# as INFRASTRUCTURE_ERRORS are not markers; the structured evaluation_state still is.
+# The judge's prose (assessment, major_errors) is read for an infrastructure marker only when its
+# structured evaluation_state is missing or not one of the three states. A marker is then the
+# standalone token INFRASTRUCTURE_ERROR or INFRASTRUCTURE_INVALID (any case, no letter, digit or
+# underscore on either side). Prose such as "evaluator-side infrastructure errors" and longer
+# identifiers such as INFRASTRUCTURE_ERRORS are not markers.
 INFRASTRUCTURE_MARKER = re.compile(r"(?<!\w)INFRASTRUCTURE_(?:ERROR|INVALID)(?!\w)", re.IGNORECASE)
 
 
@@ -51,9 +52,16 @@ def normalize_evaluation_state(
     harness: dict[str, object],
     transport_errors: list[str],
 ) -> str:
-    """Make infrastructure classification deterministic and non-scoreable."""
+    """Make infrastructure classification deterministic and non-scoreable.
+
+    The transport and the harness decide first. The judge's structured evaluation_state, when it is one of the
+    three states, decides next; its prose is only the fallback for a missing or unknown state.
+    """
     if transport_errors or harness.get("evaluation_state") == "infrastructure_error":
         return "infrastructure_error"
+    state = model_result.get("evaluation_state")
+    if state in {"scoreable", "fatal_zero", "infrastructure_error"}:
+        return str(state)
     assessment = str(model_result.get("assessment", "")).upper()
     major_errors = model_result.get("major_errors", [])
     marker_text = "\n".join(
@@ -62,9 +70,6 @@ def normalize_evaluation_state(
     )
     if INFRASTRUCTURE_MARKER.search(marker_text):
         return "infrastructure_error"
-    state = model_result.get("evaluation_state")
-    if state in {"scoreable", "fatal_zero", "infrastructure_error"}:
-        return str(state)
     fallback = harness.get("evaluation_state", "scoreable")
     return str(fallback) if fallback in {"scoreable", "fatal_zero"} else "scoreable"
 
@@ -226,6 +231,43 @@ def strict_json(text: str) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("Eval response JSON must be an object")
     return value
+
+
+# The Result-judge prompt carries two output shapes: eval_prompt.md asks for "dimensions" as a list of entries named
+# by the rubric's dimension titles, and the closing "Required shape" asks for an object keyed by the machine keys
+# that verify_score.py reads. Each title is the rubric heading of the dimension with that key and maximum.
+RUBRIC_DIMENSIONS = (
+    ("required_repair_behavior", "Required repair behavior and boundary coverage", 55),
+    ("public_regression_compatibility", "Public regression and compatibility", 20),
+    ("patch_scope_integrity", "Patch scope, integrity, and portability", 15),
+    ("repair_execution_reporting", "Reporting and executable evidence", 10),
+)
+
+
+def bind_dimension_titles(model_result: dict[str, object]) -> tuple[dict[str, object], list[str] | None]:
+    """A reply in the eval_prompt.md shape gets its dimension list keyed by machine key, entry for entry.
+
+    Only an exact match is bound: a list of four objects whose names are the four rubric titles, each once, with the
+    rubric maximum. Every entry and every other field stay as the judge wrote them, so verify_score.py checks the
+    same scores. Any other reply is returned unchanged and verify_score.py judges it as before. Returns the reply
+    and the bound titles in reply order (None when nothing was bound).
+    """
+    dimensions = model_result.get("dimensions")
+    if not isinstance(dimensions, list) or len(dimensions) != len(RUBRIC_DIMENSIONS):
+        return model_result, None
+    by_title = {title: (key, maximum) for key, title, maximum in RUBRIC_DIMENSIONS}
+    if not all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in dimensions):
+        return model_result, None
+    names = [item["name"] for item in dimensions]
+    if len(set(names)) != len(names) or set(names) != set(by_title):
+        return model_result, None
+    maximum_is_int = all(isinstance(item.get("max"), int) and not isinstance(item.get("max"), bool)
+                         for item in dimensions)
+    if not maximum_is_int or any(item["max"] != by_title[item["name"]][1] for item in dimensions):
+        return model_result, None
+    bound = dict(model_result)
+    bound["dimensions"] = {by_title[item["name"]][0]: item for item in dimensions}
+    return bound, names
 
 
 def eval_ca_bundle(prefix: Path) -> Path:
@@ -871,6 +913,7 @@ def main() -> int:
     model_result = redact_object(model_result, secret_strings)
     if not isinstance(model_result, dict):
         model_result = {}
+    model_result, dimension_titles_bound = bind_dimension_titles(model_result)
     evaluation_state = normalize_evaluation_state(model_result, harness, errors)
     result_errors = list(errors)
     if evaluation_state == "infrastructure_error" and not result_errors:
@@ -896,6 +939,8 @@ def main() -> int:
         "evidence_reduced": evidence_reduced,
         "prompt_reduction": redact_object(prompt_reduction, secret_strings),
         "judge_http_errors": judge_http_errors,
+        # Non-scoring receipt: the rubric titles whose list entries were keyed by machine key (None: no binding).
+        "dimension_titles_bound": dimension_titles_bound,
     }
     if prompt_reduction is not None:
         write_json(args.output_dir / "prompt_reduction.json", eval_result["prompt_reduction"])

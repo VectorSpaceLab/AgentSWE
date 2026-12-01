@@ -6,8 +6,11 @@ import json
 import mimetypes
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import tempfile
+import time
 
 
 def digest(value):
@@ -24,11 +27,35 @@ def tree_digest(root):
     return h.hexdigest()
 
 
+BROWSER_GROUP='browser_group.json'  # written next to the plan by browser_probe.mjs while its Chromium process group runs
+
+
+def stop_browser_group(record):
+    """Kill a Chromium process group the probe did not tear down itself (timeout, crash, signal) and remove its profile."""
+    try:value=json.loads(record.read_text())
+    except (OSError,ValueError):return
+    try:
+        if not isinstance(value,dict):return
+        pgid=value.get('pgid')
+        if type(pgid) is int and pgid>1 and pgid!=os.getpgrp():
+            try:os.killpg(pgid,signal.SIGKILL)
+            except (ProcessLookupError,PermissionError):pass
+        profile=Path(str(value.get('profile','')))
+        if profile.is_absolute() and profile.name.startswith('data-web-chrome-') and profile.is_dir() and not profile.is_symlink():
+            for _ in range(20):
+                shutil.rmtree(profile,ignore_errors=True)
+                if not profile.exists():break
+                time.sleep(0.1)
+    finally:
+        record.unlink(missing_ok=True)
+
+
 def browser(files,entry,steps,work,disable_javascript=False):
     plan={'files':{name:{'base64':base64.b64encode(path.read_bytes()).decode(),'mime':mimetypes.guess_type(name)[0] or 'text/plain'} for name,path in files.items()},'entry':entry,'steps':steps,'disable_javascript':disable_javascript}
     work.mkdir(parents=True,exist_ok=True)
     plan_path=work/'browser_plan.json';plan_path.write_text(json.dumps(plan))
     env={key:value for key,value in os.environ.items() if not any(token in key.upper() for token in ('KEY','TOKEN','SECRET','AUTH','PROXY'))}
+    group_record=work/BROWSER_GROUP;group_record.unlink(missing_ok=True)  # never act on a record left by an earlier run
     try:
         cp=subprocess.run([os.environ.get('NODE','node'),str(Path(__file__).with_name('browser_probe.mjs')),str(plan_path)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,timeout=150,env=env)
         (work/'browser.stderr.log').write_text(cp.stderr)
@@ -36,6 +63,9 @@ def browser(files,entry,steps,work,disable_javascript=False):
         if cp.returncode:raise RuntimeError('browser worker exited '+str(cp.returncode))
     except Exception as exc:
         result={'valid':False,'evaluation_state':'infrastructure_error','errors':[type(exc).__name__+': '+str(exc)],'snapshots':[]}
+    finally:
+        # A timeout kills only the Node worker; its Chromium runs in a separate process group recorded by the worker.
+        stop_browser_group(group_record)
     (work/'browser_evidence.json').write_text(json.dumps(result))
     return result
 

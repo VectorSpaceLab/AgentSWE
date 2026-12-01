@@ -87,6 +87,61 @@ def extract_pdf(path, root, side, offset=0, document_id=None):
     document.close()
     return pages, images
 
+def fold_presentation_forms(text):
+    """Arabic presentation forms (shaped glyph codes a PDF text layer may carry) as the letters they shape."""
+    return ''.join(unicodedata.normalize('NFKC', c) if 0xFB50 <= ord(c) <= 0xFDFF or 0xFE70 <= ord(c) <= 0xFEFF else c
+                   for c in text)
+
+def _centre_in(bbox, rect):
+    x0, y0, x1, y1 = bbox
+    return rect.x0 <= (x0 + x1) / 2 <= rect.x1 and rect.y0 <= (y0 + y1) / 2 <= rect.y1
+
+SERIALIZATIONS = ('geometric', 'content-order', 'centred', 'displayed-order', 'content-stream')
+
+def anchor_texts(fitz, page, rect, trace):
+    """The text inside one anchor box, serialized the ways a PDF can carry it in reading order.
+
+    geometric: PyMuPDF's clipped text sorted by position (unrotated page). content-order: the same clip in the PDF's
+    own order (rotated or vertical text, right-to-left lines). centred: only characters whose box centre lies in the
+    anchor box, in content order (a clip also returns glyph parts of the neighbouring lines, such as descenders).
+    displayed-order: the centred lines as a reader of the displayed (rotated) page meets them, rows top to bottom
+    and left to right. content-stream: the glyphs the content stream draws in the box, combining marks kept with
+    their base letter (the structured-text device can drop a raised mark).
+    """
+    lines = []
+    for block in page.get_text('rawdict', clip=rect)['blocks']:
+        if block.get('type') != 0: continue
+        for line in block['lines']:
+            text = ''.join(c['c'] for span in line['spans'] for c in span['chars'] if _centre_in(c['bbox'], rect))
+            if text.strip(): lines.append((fitz.Rect(line['bbox']) * page.rotation_matrix, text))
+    rows = []
+    for box, text in sorted(lines, key=lambda line: (line[0].y0, line[0].x0)):
+        row = next((r for r in rows if min(r[0].y1, box.y1) - max(r[0].y0, box.y0) > 0.5 * min(r[0].height, box.height)), None)
+        if row is None: rows.append([fitz.Rect(box), [(box, text)]])
+        else: row[0] |= box; row[1].append((box, text))
+    glyphs = []
+    for span in trace:
+        kept, run = False, []
+        for c in span['chars']:
+            char = chr(c[0]) if c[0] > 0 else ''
+            # A combining mark belongs to the letter before it, wherever the mark itself is drawn.
+            kept = kept if char and unicodedata.combining(char) else _centre_in(c[3], rect)
+            if kept: run.append(char)
+        if run: glyphs.append(''.join(run))
+    return {'geometric': page.get_text('text', clip=rect, sort=True), 'content-order': page.get_text('text', clip=rect),
+            'centred': '\n'.join(text for _, text in lines),
+            'displayed-order': '\n'.join(' '.join(t for _, t in sorted(r[1], key=lambda x: x[0].x0)) for r in sorted(rows, key=lambda r: r[0].y0)),
+            'content-stream': '\n'.join(glyphs)}
+
+def raster_text_in(fitz, page, rect, textpage):
+    """OCR words centred in the box that no native character covers: text the page shows only as pixels. Words
+    without a letter or digit (scan speckle, rules) do not count, and a single word is not enough."""
+    native = [fitz.Rect(c['bbox']) for b in page.get_text('rawdict')['blocks'] if b.get('type') == 0
+              for line in b['lines'] for span in line['spans'] for c in span['chars'] if c['c'].strip()]
+    words = [w[4] for w in page.get_text('words', textpage=textpage) if any(ch.isalnum() for ch in w[4])
+             and _centre_in(w[:4], rect) and not any(fitz.Rect(w[:4]).intersects(n) for n in native)]
+    return words if len(words) >= 2 else []
+
 def check_alignment(path, sources, target):
     import fitz
     errors, records = [], []
@@ -116,7 +171,7 @@ def check_alignment(path, sources, target):
                 documents[item['document_id']] = (doc, offset)
                 offset += len(doc)
         target_doc = fitz.open(target)
-        seen, orders, ocr_pages = set(), set(), {}
+        seen, orders, ocr_pages, trace_cache = set(), set(), {}, {}
         # 0916 fix: keep every fitz Page alive for the whole loop. PyMuPDF TextPage objects hold weak
         # references to their Page; re-fetching doc[i] per anchor let the old Page be collected and a
         # later OCR reuse raised "ReferenceError: weakly-referenced object no longer exists".
@@ -136,7 +191,7 @@ def check_alignment(path, sources, target):
                 part = item.get(side)
                 if not isinstance(part, dict) or not isinstance(part.get('anchors'), list):
                     errors.append(str(rid) + ': missing ' + side); continue
-                texts, anchors = [], []
+                texts, anchors, ocr_text, raster_pages = {kind: [] for kind in SERIALIZATIONS}, [], False, []
                 for anchor in part['anchors']:
                     try:
                         if not isinstance(anchor, dict): raise ValueError('anchor is not an object')
@@ -156,7 +211,9 @@ def check_alignment(path, sources, target):
                             if page_key not in page_cache: page_cache[page_key] = target_doc[number-1]
                             page = page_cache[page_key]
                         rect = fitz.Rect(x*page.rect.width, y*page.rect.height, (x+w)*page.rect.width, (y+h)*page.rect.height) * page.derotation_matrix
-                        text = page.get_text('text', clip=rect, sort=True)
+                        if page_key not in trace_cache: trace_cache[page_key] = page.get_texttrace()
+                        variants = anchor_texts(fitz, page, rect, trace_cache[page_key])
+                        text = variants['geometric']
                         method = 'native'
                         if not text.strip() and page.get_images():
                             key = (side, anchor.get('document_id'), number)
@@ -167,24 +224,54 @@ def check_alignment(path, sources, target):
                                 # TextPage extraction ignores clip: retain words by visible geometry.
                                 words = page.get_text('words',textpage=ocr_pages[key],sort=True)
                                 text = ' '.join(w[4] for w in words if fitz.Rect(w[:4]).intersects(rect))
+                                variants = {kind: text for kind in variants}
                                 method = 'ocr-eng; confidence requires review'
+                                ocr_text = True
                             elif item.get('status') == 'aligned':
                                 errors.append(f'{rid} {side}: confident anchor has no independently recovered text')
-                        texts.append(text)
+                        elif page.get_images():
+                            raster_pages.append((page, rect, (side, anchor.get('document_id'), number), len(anchors)))
+                        for kind, value in variants.items(): texts[kind].append(value)
                         anchors.append({**anchor, 'extracted_text': text, 'extraction': method})
                     except (ValueError, KeyError, IndexError, TypeError) as exc:
                         errors.append(f'{rid} {side}: {exc}')
-                actual = text_digest(' '.join(texts))
-                matched = actual == part.get('text_digest')
-                if not matched: errors.append(f'{rid} {side}: text digest mismatch')
+                declared = part.get('text_digest')
+                actual = text_digest(' '.join(texts['geometric']))
+                # The public digest is over the side's normalized semantic text and names no extraction order,
+                # character-assignment rule or OCR engine: any serialization above that reproduces it matches.
+                serialization = next((kind + suffix for kind, parts in texts.items() for suffix, fold in (('', False), ('+arabic-letters', True))
+                                      if text_digest(fold_presentation_forms(' '.join(parts)) if fold else ' '.join(parts)) == declared), None)
+                matched = serialization is not None
+                if not matched and not ocr_text:
+                    # Native text plus text the page shows only as pixels (a kept scan region) is partly raster.
+                    for page, rect, key, index in raster_pages:
+                        if key not in ocr_pages:
+                            try:ocr_pages[key] = page.get_textpage_ocr(language='eng',dpi=180,full=True)
+                            except Exception:ocr_pages[key] = None
+                        if ocr_pages[key] is not None and raster_text_in(fitz, page, rect, ocr_pages[key]):
+                            anchors[index]['extraction'] = 'native; box also holds raster text (ocr-eng)'
+                            ocr_text = True
+                # Where the side's text exists, wholly or partly, only as raster (a source scan, or scan/imagery kept
+                # raster in the translation), the evaluator's own OCR cannot reproduce the declared digest
+                # deterministically. An unresolved side without anchors uses the empty-text digest only when no text
+                # was recovered, so the digest of text it did recover has no box to be checked against. Either
+                # mismatch is recorded for review, not counted as an alignment defect.
+                unanchored = not part['anchors'] and item.get('status') == 'unresolved'
+                reproducible = not ocr_text and not unanchored
+                if not matched and reproducible: errors.append(f'{rid} {side}: text digest mismatch')
                 if not anchors and item.get('status') != 'unresolved': errors.append(f'{rid} {side}: no reliable anchors')
-                checked[side] = {'anchors': anchors, 'actual_text_digest': actual, 'declared_text_digest': part.get('text_digest'), 'digest_matches': matched}
+                checked[side] = {'anchors': anchors, 'actual_text_digest': actual, 'declared_text_digest': declared,
+                    'digest_matches': matched, 'digest_serialization': serialization,
+                    'digest_reproducible': reproducible}
             records.append(checked)
         target_doc.close()
         for doc, _ in documents.values(): doc.close()
     except (OSError, ValueError, TypeError, KeyError) as exc:
         errors.append(type(exc).__name__ + ': ' + str(exc))
-    return {'functional': bool(records) and not errors, 'errors': errors, 'records': records}
+    unverified = [f"{r['id']} {side}" for r in records for side in ('source', 'target')
+                  if isinstance(r.get(side), dict) and not r[side]['digest_matches'] and not r[side]['digest_reproducible']]
+    return {'functional': bool(records) and not errors, 'errors': errors, 'records': records,
+            'digests_not_reproducible': unverified}
 
 def seal(root, value):
     value['schema_version'] = 'pdf-visual-evidence-v1'

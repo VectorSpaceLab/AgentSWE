@@ -78,18 +78,41 @@ def main():
     resource.setrlimit(resource.RLIMIT_CPU, (90, 90))
     resource.setrlimit(resource.RLIMIT_FSIZE, (128 * 1024**2, 128 * 1024**2))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    broker_close = None
+    if config.get('controlled_python_children'):
+        # The trusted broker is forked before the sandbox is entered; see controlled_process_broker.py.
+        import importlib.util
+        module_path = Path(__file__).with_name('controlled_process_broker.py')
+        spec = importlib.util.spec_from_file_location('_controlled_process_broker', module_path)
+        broker_module = importlib.util.module_from_spec(spec)
+        previous = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True  # the evaluator writes nothing next to its own files (-I ignores the env)
+        try:
+            spec.loader.exec_module(broker_module)
+        finally:
+            sys.dont_write_bytecode = previous
+        broker_close = broker_module.install(config, sandbox)
     try:
         isolation = sandbox([sys.base_prefix, '/usr/lib', '/lib', '/lib64', config['repository'], config['script']], config['write_paths'])
     except Exception as exc:
         print(json.dumps({'infrastructure_error': type(exc).__name__ + ': ' + str(exc)}), flush=True)
         return 125
+    if broker_close is not None:
+        isolation['controlled_python_children'] = {'max_total': 32, 'max_active': 1,
+            'child_direct_processes': 'denied', 'shells': 'denied',
+            'child_output_bytes': 262144, 'total_child_output_bytes': 1048576,
+            'wall_envelope_seconds': 90}
     print(json.dumps({'sandbox_ready': isolation}), flush=True)
     if config.get('health_only'):
         return 0
     sys.path.insert(0, str(Path(config['repository']) / 'src'))
     sys.argv = config['argv']
-    runpy.run_path(config['script'], run_name='__main__')
-    return 0
+    try:
+        runpy.run_path(config['script'], run_name='__main__')
+        return 0
+    finally:
+        if broker_close is not None:
+            broker_close()
 
 
 if __name__ == '__main__':

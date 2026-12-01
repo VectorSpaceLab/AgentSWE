@@ -1,16 +1,19 @@
-"""Creation judge infrastructure markers: only a standalone token voids a scored case.
+"""Creation judge infrastructure markers: only a standalone token in the prose fallback voids a case.
 
     python3 -m unittest tests/test_creation_judge_markers.py      (standard library only; no model calls)
 
 Every Creation eval's `normalize_evaluation_state` decides whether a judged case is an infrastructure error (not
-scoreable). A case is an infrastructure error when the harness or the transport says so, when the judge's structured
-`evaluation_state` is `infrastructure_error`, or when the judge's `assessment` / `major_errors` contain the
-standalone token INFRASTRUCTURE_ERROR or INFRASTRUCTURE_INVALID: underscores, any case, and no letter, digit or
-underscore immediately before or after it.
+scoreable). A case is an infrastructure error when the harness or the transport says so, or when the judge's
+structured `evaluation_state` is `infrastructure_error`. Only when that structured state is missing or not one of
+`scoreable`, `fatal_zero`, `infrastructure_error` does the judge's prose decide, and then a case is an
+infrastructure error when its `assessment` / `major_errors` contain the standalone token INFRASTRUCTURE_ERROR or
+INFRASTRUCTURE_INVALID: underscores, any case, and no letter, digit or underscore immediately before or after it.
+(tests/test_creation_state_precedence.py covers the order: a valid structured state is never overridden by prose.)
 
 The previous rule replaced every non-alphanumeric character with `_` and matched substrings, so judge prose such as
 "evaluator-side infrastructure errors" became INFRASTRUCTURE_ERRORS and voided a case the judge had scored 32/100 (a
-web-research-report smoke). The first test below uses that judge output verbatim.
+web-research-report smoke). The first test below uses that judge output verbatim, with and without its structured
+state, so the prose itself is read.
 """
 from __future__ import annotations
 
@@ -28,13 +31,15 @@ TASKS = sorted(p.name for p in CREATION.iterdir()
 def load_normalizer(task: str):
     """Load one task's run_eval.py without leaking its sys.path entry or sibling imports into other tests."""
     path = CREATION / task / "adapter" / "eval-template" / "solution" / "run_eval.py"
-    saved_path, saved_modules = list(sys.path), set(sys.modules)
+    saved_path, saved_modules, saved_flag = list(sys.path), set(sys.modules), sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # no __pycache__ in the task trees
     try:
         spec = importlib.util.spec_from_file_location(f"judge_markers_{task.replace('-', '_')}", path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
     finally:
         sys.path[:] = saved_path
+        sys.dont_write_bytecode = saved_flag
         for name in set(sys.modules) - saved_modules:
             sys.modules.pop(name, None)
     return module.normalize_evaluation_state
@@ -75,10 +80,14 @@ WEB_SMOKE_JUDGE = {
 
 
 def judge(assessment: str = "Artifacts are valid; ordinary rubric deductions apply.", major_errors=(), **fields):
-    value = {"evaluation_state": "scoreable", "score": 40, "dimensions": {},
-             "assessment": assessment, "major_errors": list(major_errors)}
+    """A judge reply without a structured evaluation_state, so the prose fallback decides (unless fields add one)."""
+    value = {"score": 40, "dimensions": {}, "assessment": assessment, "major_errors": list(major_errors)}
     value.update(fields)
     return value
+
+
+def stateless(model_result: dict) -> dict:
+    return {key: value for key, value in model_result.items() if key != "evaluation_state"}
 
 
 class StandaloneMarkers(unittest.TestCase):
@@ -91,6 +100,13 @@ class StandaloneMarkers(unittest.TestCase):
 
     def test_real_web_smoke_prose_is_scoreable(self):
         self.check(WEB_SMOKE_JUDGE, "scoreable")
+        self.check(stateless(WEB_SMOKE_JUDGE), "scoreable")
+
+    def test_unknown_structured_state_falls_back_to_prose(self):
+        for state in (None, "", "valid", "Scoreable", 0):
+            with self.subTest(state=state):
+                self.check(judge("INFRASTRUCTURE_INVALID: no evidence.", evaluation_state=state), "infrastructure_error")
+                self.check(judge(evaluation_state=state), "scoreable")
 
     def test_standalone_infrastructure_invalid_marker(self):
         self.check(judge("INFRASTRUCTURE_INVALID: the frozen evidence bundle could not be read."),
@@ -127,8 +143,10 @@ class StandaloneMarkers(unittest.TestCase):
 
     def test_ordinary_states_pass_through(self):
         self.check(judge(), "scoreable")
+        self.check(judge(evaluation_state="scoreable"), "scoreable")
         self.check(judge(evaluation_state="fatal_zero", score=0), "fatal_zero",
                    harness=dict(HARNESS, evaluation_state="fatal_zero", fatal_gate=True))
+        self.check(judge(score=0), "fatal_zero", harness=dict(HARNESS, evaluation_state="fatal_zero", fatal_gate=True))
 
 
 if __name__ == "__main__":

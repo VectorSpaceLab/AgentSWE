@@ -1,20 +1,29 @@
 // Credential-free browser worker. The parent owns expectations and all assertions.
 import {spawn,spawnSync} from 'node:child_process';
-import {mkdtempSync,readFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {createHash} from 'node:crypto';
 
 const plan=JSON.parse(readFileSync(process.argv[2],'utf8'));
+// While Chromium runs, its process group and profile are recorded next to the plan, so the caller can still stop the
+// group and remove the profile if this worker is killed or crashes before its own teardown.
+const groupFile=path.join(path.dirname(path.resolve(process.argv[2])),'browser_group.json');
 const chrome=process.env.CHROMIUM;
 const errors=[];const snapshots=[];const requests=[];
 let browser,server,ws,profile,healthy=false;
+// Chromium and its helper processes run in their own process group (detached spawn), so teardown can signal all of
+// them; a worker that exits or is told to stop early takes the group down with it.
+let groupDone=false;const signalGroup=signal=>{if(browser&&browser.pid&&!groupDone)try{process.kill(-browser.pid,signal);}catch{}};
+process.once('exit',()=>signalGroup('SIGKILL'));
+for(const [signal,number] of [['SIGINT',2],['SIGTERM',15],['SIGHUP',1]])process.once(signal,()=>{signalGroup('SIGKILL');process.exit(128+number);});
 const result={protocol:'trusted-browser-observation-v1',errors,snapshots,requests};
 try {
   if(!chrome||spawnSync(chrome,['--version'],{encoding:'utf8'}).status!==0)throw Error('trusted Chromium missing');
   profile=mkdtempSync(path.join(tmpdir(),'data-web-chrome-'));
-  browser=spawn(chrome,['--headless=new','--no-sandbox','--disable-gpu','--disable-background-networking','--disable-default-apps','--disable-extensions','--disable-sync','--no-first-run','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe'],env:Object.fromEntries(Object.entries(process.env).filter(([key])=>!/KEY|TOKEN|SECRET|PROXY|AUTH/i.test(key)))});
+  browser=spawn(chrome,['--headless=new','--no-sandbox','--disable-gpu','--disable-background-networking','--disable-default-apps','--disable-extensions','--disable-sync','--no-first-run','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'],{stdio:['ignore','ignore','pipe'],detached:true,env:Object.fromEntries(Object.entries(process.env).filter(([key])=>!/KEY|TOKEN|SECRET|PROXY|AUTH/i.test(key)))});
+  try{writeFileSync(groupFile,JSON.stringify({pgid:browser.pid,profile}));}catch{}
   const endpoint=await new Promise((resolve,reject)=>{let text='';const timer=setTimeout(()=>reject(Error('trusted Chromium startup timeout')),15000);browser.stderr.on('data',data=>{text+=data;const m=text.match(/DevTools listening on (ws:\/\/\S+)/);if(m){clearTimeout(timer);resolve(m[1]);}});browser.on('exit',()=>reject(Error('trusted Chromium startup exit')));});
   ws=new WebSocket(endpoint);await new Promise((resolve,reject)=>{ws.addEventListener('open',resolve,{once:true});ws.addEventListener('error',reject,{once:true});});
   let sequence=0;const pending=new Map();let session;
@@ -57,5 +66,8 @@ try {
   result.valid=errors.length===0;result.evaluation_state='scoreable';result.health=health;
   await call('Browser.close',{},null).catch(()=>{});
 }catch(error){errors.push({error:String(error)});result.valid=false;result.evaluation_state=healthy?'scoreable':'infrastructure_error';}
-finally{if(ws)ws.close();if(server)await new Promise(resolve=>server.close(resolve));if(browser)browser.kill('SIGTERM');if(profile)rmSync(profile,{recursive:true,force:true});}
+// Teardown: ask the whole browser process group to stop and wait (at most two seconds) for the browser to exit, then
+// kill whatever is left of the group (helpers can outlive the browser and keep writing the profile), and remove the
+// temporary profile with retries that re-read it. A profile that still cannot be removed never replaces the result.
+finally{if(ws)ws.close();if(server)await new Promise(resolve=>server.close(resolve));if(browser){let timer;const exited=new Promise(resolve=>{if(browser.exitCode!==null||browser.signalCode!==null)resolve();else browser.once('exit',resolve);});signalGroup('SIGTERM');await Promise.race([exited,new Promise(resolve=>{timer=setTimeout(resolve,2000);})]);clearTimeout(timer);signalGroup('SIGKILL');groupDone=true;}if(profile){for(let attempt=0;attempt<20;attempt++){try{rmSync(profile,{recursive:true,force:true});break;}catch(cleanupError){await new Promise(resolve=>setTimeout(resolve,100));}}}try{rmSync(groupFile,{force:true});}catch{}}
 console.log(JSON.stringify(result));

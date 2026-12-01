@@ -12,12 +12,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
+SELF_LINK = re.compile(r"(?:\./)?review\.html(?:#.*)?", re.S)
+
 
 class IdCollector(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=False)
-        self.ids: list[str] = []
-        self.attributes_by_id: dict[str, dict[str, str | None]] = {}
         self.nonself_attributes: list[str] = []
         self.external_elements: list[str] = []
         self.inline_styles: list[str] = []
@@ -25,9 +25,6 @@ class IdCollector(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = dict(attrs)
-        if values.get("id"):
-            self.ids.append(values["id"] or "")
-            self.attributes_by_id[values["id"] or ""] = values
         for key in ("src", "href", "action", "poster", "data", "srcset"):
             value = values.get(key)
             if not value:
@@ -35,6 +32,9 @@ class IdCollector(HTMLParser):
             references = [item.strip().split()[0] for item in value.split(",")] if key == "srcset" else [value.strip()]
             for reference in references:
                 if reference.startswith(("#", "data:", "blob:", "about:")):
+                    continue
+                # A navigation link to review.html itself (optionally with a fragment) stays on this page offline.
+                if tag in {"a", "area"} and key == "href" and SELF_LINK.fullmatch(reference):
                     continue
                 self.nonself_attributes.append(f"{tag}[{key}]={reference}")
         if tag in {"script", "link", "iframe", "object", "embed"}:
@@ -60,6 +60,20 @@ class IdCollector(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self.in_style:
             self.inline_styles.append(data)
+
+
+# A namespace identifier names a vocabulary and is never fetched. The standard SVG and XLink identifiers appear
+# wherever SVG is written: on inline <svg> tags, in SVG markup serialized or built (createElementNS) by scripts,
+# and in escaped SVG source shown as text. Only these exact identifiers, ending where a quote, an escaped quote,
+# whitespace or markup ends them, are left out of the literal URL scan; every other URL is still reported.
+SVG_NAMESPACE_IDENTIFIER = re.compile(
+    r"http://www\.w3\.org/(?:2000/svg|1999/xlink)"
+    r"""(?=$|[\s"'`<>),;]|\\(?:["'`]|u00(?:22|27)|x(?:22|27))|&(?i:quot|apos|lt|gt|#34|#39|#60|#62|#x22|#x27|#x3c|#x3e);)"""
+)
+
+
+def literal_url_scan_text(review: str) -> str:
+    return SVG_NAMESPACE_IDENTIFIER.sub(lambda match: " " * len(match.group(0)), review)
 
 
 def load_json(path: Path, errors: list[str]) -> Any:
@@ -126,11 +140,18 @@ def main() -> int:
     cited_sources = {evidence.get("source") for evidence in evidence_map.values() if isinstance(evidence.get("source"), str)}
     if set(entries) != cited_sources:
         errors.append(f"bundle sources must exactly equal cited sources; bundled={sorted(entries)}, cited={sorted(cited_sources)}")
+    bundled_assets: dict[Path, str] = {}
     for source_id, entry in entries.items():
+        # source_id is the case-relative asset path; the "assets/" directory prefix is optional.
         asset = assets.get(source_id)
+        if asset is None and source_id.startswith("assets/"):
+            asset = assets.get(source_id[len("assets/"):])
         if asset is None:
             errors.append(f"bundle source {source_id!r} is not an active-case asset")
             continue
+        if asset in bundled_assets:
+            errors.append(f"bundle sources {bundled_assets[asset]!r} and {source_id!r} are the same asset")
+        bundled_assets[asset] = source_id
         required_entry = {"source_id", "mime_type", "sha256", "encoding", "bytes_base64"}
         missing_entry = sorted(required_entry - entry.keys())
         if missing_entry:
@@ -182,19 +203,31 @@ def main() -> int:
     if set(evidence_targets) != set(evidence_map):
         errors.append("manifest evidence IDs do not exactly equal claims JSON evidence IDs")
 
-    manifest_dom_ids: list[str] = []
+    # Claim and evidence elements are selected and highlighted one by one, so each dom_id names one element that is
+    # not also a source target. A source target carries one data-source-id/-sha256/-native-locator, so evidence that
+    # cites the same source with an identical native locator may share it; any other reuse is an error.
+    item_dom_ids: list[str] = []
+    source_dom_targets: dict[str, set[str]] = {}
     for target in claim_targets.values():
         if isinstance(target, dict) and isinstance(target.get("dom_id"), str):
-            manifest_dom_ids.append(target["dom_id"])
+            item_dom_ids.append(target["dom_id"])
     for target in evidence_targets.values():
         if not isinstance(target, dict):
             continue
-        for key in ("dom_id", "source_dom_id"):
-            if isinstance(target.get(key), str):
-                manifest_dom_ids.append(target[key])
-    reused_manifest_dom_ids = sorted({item for item in manifest_dom_ids if manifest_dom_ids.count(item) > 1})
+        if isinstance(target.get("dom_id"), str):
+            item_dom_ids.append(target["dom_id"])
+        if isinstance(target.get("source_dom_id"), str):
+            native = json.dumps([target.get("source_id"), target.get("source_sha256"), target.get("native_locator")],
+                                sort_keys=True)
+            source_dom_targets.setdefault(target["source_dom_id"], set()).add(native)
+    reused_manifest_dom_ids = sorted(
+        {item for item in item_dom_ids if item_dom_ids.count(item) > 1}
+        | (set(item_dom_ids) & set(source_dom_targets))
+        | {item for item, natives in source_dom_targets.items() if len(natives) > 1}
+    )
     if reused_manifest_dom_ids:
-        errors.append("manifest DOM target IDs must be globally unique: " + ", ".join(reused_manifest_dom_ids[:10]))
+        errors.append("manifest DOM target IDs must be globally unique (evidence may share a source_dom_id only for "
+                      "the same source, hash and native locator): " + ", ".join(reused_manifest_dom_ids[:10]))
 
     for claim_id, claim in claim_map.items():
         target = claim_targets.get(claim_id)
@@ -242,32 +275,9 @@ def main() -> int:
         collector.feed(review)
     except Exception as exc:
         errors.append(f"review.html parser failure: {exc}")
-    duplicates = sorted({item for item in collector.ids if collector.ids.count(item) > 1})
-    if duplicates:
-        errors.append(f"review.html has duplicate DOM IDs: {', '.join(duplicates[:10])}")
-    dom_ids = set(collector.ids)
-    for claim_id, target in claim_targets.items():
-        if isinstance(target, dict) and target.get("dom_id") not in dom_ids:
-            errors.append(f"review.html lacks claim DOM target for {claim_id!r}")
-    for evidence_id, target in evidence_targets.items():
-        if not isinstance(target, dict):
-            continue
-        for key in ("dom_id", "source_dom_id"):
-            if target.get(key) not in dom_ids:
-                errors.append(f"review.html lacks {key} for evidence {evidence_id!r}")
-        source_dom_id = target.get("source_dom_id")
-        attributes = collector.attributes_by_id.get(source_dom_id, {}) if isinstance(source_dom_id, str) else {}
-        if attributes.get("data-source-id") != target.get("source_id"):
-            errors.append(f"review.html source target {source_dom_id!r} has wrong data-source-id")
-        if attributes.get("data-source-sha256") != target.get("source_sha256"):
-            errors.append(f"review.html source target {source_dom_id!r} has wrong data-source-sha256")
-        native_text = attributes.get("data-native-locator")
-        try:
-            native_value = json.loads(native_text) if isinstance(native_text, str) else None
-        except json.JSONDecodeError:
-            native_value = None
-        if native_value != target.get("native_locator"):
-            errors.append(f"review.html source target {source_dom_id!r} has wrong data-native-locator")
+    # The page's DOM is the one its scripts build, so DOM-ID uniqueness and the presence, visibility and
+    # data-source-id/-sha256/-native-locator attributes of every manifest target are checked on the live page by
+    # validate_viewer_interaction.mjs after the review's JavaScript has run, not on the raw HTML text.
     if collector.nonself_attributes or collector.external_elements:
         examples = (collector.nonself_attributes + collector.external_elements)[:5]
         errors.append("review.html contains non-self-contained element dependencies: " + ", ".join(examples))
@@ -280,7 +290,7 @@ def main() -> int:
         if not reference.startswith(("data:", "blob:", "#")):
             errors.append(f"review.html contains non-self-contained CSS reference {reference!r}")
             break
-    if re.search(r"(?i)(?:https?|wss?|file):/{1,3}", review):
+    if re.search(r"(?i)(?:https?|wss?|file):/{1,3}", literal_url_scan_text(review)):
         errors.append("review.html contains a literal remote or file URL")
     for token in ("window.__reviewTestApi", "selectClaim", "selectEvidence", "getState"):
         if token not in review:

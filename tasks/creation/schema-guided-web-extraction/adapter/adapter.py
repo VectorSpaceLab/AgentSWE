@@ -503,7 +503,7 @@ def stage_task(
         task_dir / "tests" / "oracles.json",
     )
 
-    for helper in ("browser_probe.mjs", "trusted_evidence.py", "workflow_browser.py"):
+    for helper in ("browser_probe.mjs", "trusted_evidence.py", "workflow_browser.py", "locator_reference_adapter.py"):
         shutil.copy2(benchmark / "evaluator" / helper, task_dir / "tests" / helper)
 
     case_digest = tree_digest(case_dir)

@@ -118,16 +118,70 @@ def sanitize_log_path(path: Path, secrets: tuple[bytes, ...]) -> tuple[bool, boo
     return secret_seen, False
 
 
+REQUIRED_OUTPUTS = ("solution.patch", "repair_report.json", "run_report.json", "migration_report.json")
+MAX_RUN_REPORT_BYTES = 2_000_000
+
+
+def declared_outputs(root: Path) -> set[str]:
+    """Output-relative paths of the required outputs and of every artifact run_report.json lists.
+
+    A listed path may be output-relative or absolute beneath the --output directory. run_report.json is read only
+    when it is a regular file of at most 2 MB; otherwise only the required outputs are declared.
+    """
+    declared = set(REQUIRED_OUTPUTS)
+    report = root / "run_report.json"
+    try:
+        if report.is_symlink() or not report.is_file() or report.stat().st_size > MAX_RUN_REPORT_BYTES:
+            return declared
+        value = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return declared
+    listed = value.get("artifact_paths") if isinstance(value, dict) else None
+    if not isinstance(listed, list):
+        return declared
+    prefixes = {str(root).rstrip("/") + "/", str(root.resolve()).rstrip("/") + "/"}
+    for item in listed:
+        if not isinstance(item, str):
+            continue
+        prefix = next((p for p in prefixes if item.startswith(p)), None)
+        if prefix is not None:
+            item = item[len(prefix):]
+        elif item.startswith("/"):
+            continue
+        parts = [part for part in item.split("/") if part not in ("", ".")]
+        if parts and ".." not in parts:
+            declared.add("/".join(parts))
+    return declared
+
+
 def unsafe_output_entries(root: Path) -> list[str]:
+    """Symlinks and special objects that void the case: the output root itself, a required output or listed
+    artifact, or a directory on the way to one. sanitize_output deletes every symlink and special object before the
+    output is archived, so none is ever followed; the ones elsewhere (scratch_output_entries) are only recorded.
+    The interface requires worktrees, probes and case caches to stay beneath --output and forbids symlinks only in
+    solution.patch, so a link left in that scratch state does not by itself void the case."""
     if root.is_symlink() or not root.is_dir():
         return ["."]
+    declared = declared_outputs(root)
+    return [relative for relative in _symlink_or_special_entries(root)
+            if relative in declared or any(path.startswith(relative + "/") for path in declared)]
+
+
+def scratch_output_entries(root: Path) -> list[str]:
+    """Symlinks and special objects in scratch state beneath --output (removed, recorded, not voiding)."""
+    if root.is_symlink() or not root.is_dir():
+        return []
+    gating = set(unsafe_output_entries(root))
+    return [relative for relative in _symlink_or_special_entries(root) if relative not in gating]
+
+
+def _symlink_or_special_entries(root: Path) -> list[str]:
     unsafe: list[str] = []
     for path in root.rglob("*"):
         relative = path.relative_to(root).as_posix()
-        # 0916 rejudge: candidate scratch directories (top-level dot-prefixed, e.g. a bootstrapped
-        # .agentswe_venv) are not deliverables. Frozen Candidates from the 0825 protocol created such
-        # venvs inside the then-writable private prefix; the read-only replay mount pushes them into
-        # the output directory. Symlinks there are still deleted by sanitize_output before archiving.
+        # Top-level dot-prefixed directories (for example a bootstrapped .agentswe_venv) are candidate scratch
+        # directories, not deliverables, and are never reported. Symlinks there are still deleted by
+        # sanitize_output before archiving.
         if relative.split("/", 1)[0].startswith("."):
             continue
         if path.is_symlink() or (not path.is_file() and not path.is_dir()):
@@ -144,8 +198,9 @@ def redact_label(value: str, secrets: tuple[bytes, ...]) -> str:
 
 def sanitize_output(
     root: Path, secrets: tuple[bytes, ...]
-) -> tuple[bool, list[str]]:
+) -> tuple[bool, list[str], list[str]]:
     unsafe = unsafe_output_entries(root)
+    scratch = scratch_output_entries(root)
     credential_leak = False
     if root.is_symlink() or not root.is_dir():
         if root.is_symlink() or root.exists():
@@ -192,7 +247,8 @@ def sanitize_output(
                 ],
             },
         )
-    return credential_leak, [redact_label(value, secrets) for value in unsafe]
+    return (credential_leak, [redact_label(value, secrets) for value in unsafe],
+            [redact_label(value, secrets) for value in scratch])
 
 
 def stop_process_group(process: subprocess.Popen[object]) -> None:
@@ -304,7 +360,7 @@ def main() -> int:
     candidate_after = tree_digest(args.submission)
     case_after = tree_digest(case_dir)
     secrets = secret_values(Path(str(manifest["credential_path"])))
-    output_credential_leak, unsafe_entries = sanitize_output(args.output, secrets)
+    output_credential_leak, unsafe_entries, scratch_entries = sanitize_output(args.output, secrets)
     log_results = [sanitize_log_path(path, secrets) for path in (args.stdout, args.stderr)]
     log_credential_leak = any(result[0] for result in log_results)
     unsafe_log_paths = any(result[1] for result in log_results)
@@ -343,6 +399,7 @@ def main() -> int:
         "process_logs_secret_redacted": True,
         "output_structure_valid": not unsafe_entries,
         "unsafe_output_entries": unsafe_entries,
+        "removed_scratch_entries": scratch_entries,
         "process_log_paths_valid": not unsafe_log_paths,
         "evidence_path_valid": not evidence_path_unsafe,
         "network_policy": "allowlist:evaluator-owned-model-broker+authorized-search",

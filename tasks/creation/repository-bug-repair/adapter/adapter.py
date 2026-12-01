@@ -457,6 +457,8 @@ def stage_task(
         task_dir / "tests" / "evaluate_case.py",
     )
     shutil.copy2(benchmark / 'evaluator/harness/repository_worker.py', task_dir / 'tests/repository_worker.py')
+    shutil.copy2(benchmark / 'evaluator/harness/controlled_process_broker.py',
+                 task_dir / 'tests/controlled_process_broker.py')
     shutil.copytree(
         benchmark / "evaluator" / "harness" / "hidden_tests",
         task_dir / "tests" / "hidden_tests",

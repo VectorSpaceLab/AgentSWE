@@ -13,6 +13,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import time
+import http.client
+import os
+import subprocess
+import tempfile
 
 class Text(HTMLParser):
     def __init__(self):super().__init__();self.parts=[];self.skip=0;self.metadata=[];self.jsonld=None
@@ -88,23 +92,77 @@ def temporal_review(request, record):
         'archive_capture_date':capture_date,'memento_date':memento_date,'historical_engagement_verified':bool(engagement and status=='archived_body_at_or_before_cutoff'),
         'limitation':'Current cumulative votes and access timestamps do not establish historical votes. Publication metadata is source evidence, not proof that every live-page field existed then.'}
 
-def collect(case_dir,candidate_output,evidence_root):
-    request=(case_dir/'input.md').read_text()
-    if 'closed-corpus' in request.lower():return {'mode':'closed-corpus','records':[],'retrieval_calls':0}
-    manifest_path=candidate_output/'source_manifest.json'
-    try:manifest=json.loads(manifest_path.read_text())
+class SourceIncomplete(RuntimeError):
+    """A source was not read in full; it is never attached as independently retrieved evidence."""
+
+READ_CHUNK_BYTES=1024*1024
+NON_PDF_BYTE_LIMIT=12_000_000
+
+def _read_response(response,root,index):
+    """Stream one response body to disk. A PDF is read to EOF with no size cap (the public resource policy forbids
+    fixed PDF byte limits); a non-PDF body keeps the 12 MB bound. The file is published only after EOF and, when the
+    server sent Content-Length, an exact length match."""
+    prefix=bytearray();temporary=None
+    try:
+        while len(prefix)<5:  # a short read is not EOF; classify on the same PDF magic as before
+            piece=response.read(5-len(prefix))
+            if not piece:break
+            prefix.extend(piece)
+        pdf=prefix.startswith(b'%PDF-')
+        expected=response.headers.get('Content-Length')
+        if expected is not None:
+            try:
+                expected=int(expected)
+                if expected<0:raise ValueError(expected)
+            except (TypeError,ValueError):raise SourceIncomplete('invalid Content-Length; evidence incomplete')
+        count=len(prefix);digest=hashlib.sha256(prefix);html=None if pdf else bytearray(prefix)
+        with tempfile.NamedTemporaryFile(dir=root,prefix='.'+str(index)+'-',suffix='.part',delete=False) as stream:
+            temporary=Path(stream.name);stream.write(prefix)
+            while True:
+                piece=response.read(READ_CHUNK_BYTES)
+                if not piece:break
+                count+=len(piece)
+                if not pdf and count>NON_PDF_BYTE_LIMIT:raise SourceIncomplete('independent source too large; evidence incomplete')
+                stream.write(piece);digest.update(piece)
+                if html is not None:html.extend(piece)
+            if expected is not None and count!=expected:raise SourceIncomplete('response length mismatch; evidence incomplete')
+            stream.flush();os.fsync(stream.fileno())
+        path=root/(str(index)+('.pdf' if pdf else '.html'))
+        temporary.replace(path);temporary=None
+        return path,digest.hexdigest(),count,bytes(html) if html is not None else None
+    except (http.client.HTTPException,OSError,MemoryError) as exc:
+        raise SourceIncomplete('response read/resource failure: '+type(exc).__name__) from exc
+    finally:
+        if temporary is not None:temporary.unlink(missing_ok=True)
+
+def seed_urls(case_dir,candidate_output):
+    """Every URL the candidate's manifest declares, then every URL the case supplies, without duplicates."""
+    try:manifest=json.loads((candidate_output/'source_manifest.json').read_text())
     except (OSError,ValueError):manifest={}
     seeds=list(dict.fromkeys(urls(manifest)))
     supplied=[]
     for path in [case_dir/'input.md',*sorted((case_dir/'assets').glob('*.md'))]:
         supplied.extend(urls(path.read_text()))
-    seeds=list(dict.fromkeys(seeds+supplied))
-    if len(seeds)>40:raise RuntimeError('independent source set exceeds review bound; no partial source score')
+    return list(dict.fromkeys(seeds+supplied))
+
+def _collect_local(case_dir,candidate_output,evidence_root,deadline_seconds=None):
+    request=(case_dir/'input.md').read_text()
+    if 'closed-corpus' in request.lower():return {'mode':'closed-corpus','records':[],'retrieval_calls':0}
+    # The public task sets no limit on how many sources a deck cites or a manifest records, so every declared URL is
+    # reviewed. Only the evaluator's own time budget stops new retrievals; sources it never reached are unverified
+    # leads, not evidence against the deck.
+    seeds=seed_urls(case_dir,candidate_output)
     root=evidence_root/'independent_sources';root.mkdir(exist_ok=True)
     records=[]
     opener=urllib.request.build_opener(PublicRedirect())
+    started=time.monotonic()
     for index,url in enumerate(seeds):
         record={'url':url,'accessed_at':datetime.now(timezone.utc).isoformat(),'independently_retrieved':False}
+        if deadline_seconds is not None and time.monotonic()-started>deadline_seconds:
+            record.update(access_status='not_fetched_evaluator_time_budget; not evidence for a claim',
+                          error='EvaluatorTimeBudget',retrieval_attempted=False)
+            record['temporal_review']=temporal_review(request,record)
+            records.append(record);continue
         try:
             public_url(url)
             request_obj=urllib.request.Request(url,headers={'User-Agent':'AgentSWE-Evaluator/1.0 (public-source-verification)'})
@@ -119,26 +177,22 @@ def collect(case_dir,candidate_output,evidence_root):
                         time.sleep(15*(2**_try));continue
                     raise
             with response:
-                body=response.read(12_000_001)
-                if len(body)>12_000_000:raise RuntimeError('independent source too large; evidence incomplete')
                 final=response.geturl();public_url(final)
                 mime=response.headers.get('Content-Type','')
                 record.update(status=response.status,final_url=final,content_type=mime,
                     last_modified=response.headers.get('Last-Modified'),http_date=response.headers.get('Date'),
                     memento_datetime=response.headers.get('Memento-Datetime'))
-            suffix='.pdf' if body.startswith(b'%PDF-') else '.html'
-            path=root/(str(index)+suffix);path.write_bytes(body)
-            record.update(file=path.relative_to(evidence_root).as_posix(),sha256=hashlib.sha256(body).hexdigest(),independently_retrieved=True)
-            if suffix=='.html':
-                parser=Text();parser.feed(body.decode('utf-8',errors='replace'))
+                path,body_hash,body_bytes,html=_read_response(response,root,index)
+            if path.suffix=='.html':
+                parser=Text();parser.feed(html.decode('utf-8',errors='replace'))
                 record.update(text='\n'.join(parser.parts),publication_metadata=parser.metadata)
             else:
-                import subprocess
-                import os
                 tool=Path(os.environ.get('AGENTSWE_TRUSTED_ENV_PREFIX','/opt/agentswe-trusted-runtime'))/'bin/pdftotext'
                 cp=subprocess.run([str(tool),'-layout',str(path),'-'],capture_output=True,text=True,timeout=90)
-                if cp.returncode:raise RuntimeError('independent public PDF reader failed')
+                if cp.returncode:raise SourceIncomplete('independent public PDF reader failed')
                 record['text']=cp.stdout
+            record.update(file=path.relative_to(evidence_root).as_posix(),sha256=body_hash,
+                          body_bytes=body_bytes,body_eof_observed=True,independently_retrieved=True)
             record['historical_evidence']='archived_capture' if 'web.archive.org/web/' in url else 'live_source; verify publication metadata and historical cutoff in source text'
         except urllib.error.HTTPError as exc:
             # 0916 rejudge: after retries a 401/403/429/5xx source is recorded as blocked (no evidence for a claim)
@@ -152,10 +206,28 @@ def collect(case_dir,candidate_output,evidence_root):
             # the judge treats such a source as no evidence for a claim, exactly like a 404.
             record.update(access_status='network_unreachable_from_evaluator; not evidence for a claim',error=type(exc).__name__)
         except ValueError as exc:record.update(access_status='unsafe_source_not_fetched',error=str(exc))
+        except (SourceIncomplete,MemoryError,OSError,subprocess.TimeoutExpired) as exc:
+            # Refuse only this source: no truncated or unparsed body is attached, and the other sources continue.
+            for suffix in ('.pdf','.html'):(root/(str(index)+suffix)).unlink(missing_ok=True)
+            for key in ('file','sha256','text','publication_metadata','body_bytes','body_eof_observed'):record.pop(key,None)
+            record.update(independently_retrieved=False,access_status='unavailable_or_incomplete; not evidence for a claim',
+                          error=type(exc).__name__,retrieval_note=str(exc),evaluator_read_incomplete=True)
         record['temporal_review']=temporal_review(request,record)
         records.append(record)
-    infra=[r for r in records if r.get('infrastructure_http') or r.get('error') in ('URLError','TimeoutError','gaierror')]
+    infra=[r for r in records if r.get('infrastructure_http') or r.get('evaluator_read_incomplete') or r.get('error') in ('URLError','TimeoutError','gaierror','EvaluatorTimeBudget')]
     # 0916 rejudge: the evaluator host has no general egress and several public hosts bot-block it (e.g. nasa.gov -> 429 in 0.4 s).
     # Unreachable sources are reported to the judge as not independently verified; they never abort the Eval.
-    return {'mode':'independent-public-retrieval','evaluator_unreachable_sources':len(infra),'evaluator_egress_note':'sources marked network_unreachable_from_evaluator or blocked_or_rate_limited_after_retries could not be fetched from the evaluator host; treat them as unverified leads, not as evidence against the deck' if infra else None,'retrieval_calls':len(records),'records':records,
+    return {'mode':'independent-public-retrieval','evaluator_unreachable_sources':len(infra),'evaluator_egress_note':'sources marked network_unreachable_from_evaluator, blocked_or_rate_limited_after_retries, unavailable_or_incomplete or not_fetched_evaluator_time_budget could not be fetched or read in full by the evaluator; treat them as unverified leads, not as evidence against the deck' if infra else None,'retrieval_calls':sum(1 for r in records if r.get('retrieval_attempted',True)),'records':records,
         'instructions':'Source declarations are leads only. Check every material claim against these retrieved texts or page images, independently verify publication/capture dates against case cutoff, and disclose blocked or unsupported sources. HTTP access time never proves historical publication date.'}
+
+
+def collect(case_dir,candidate_output,evidence_root):
+    """Independent source review. Retrieval and PDF parsing run in a separate, bounded worker process
+    (source_collect_boundary.py), so one large or broken source can neither exhaust the evaluator process nor abort the
+    review of the other sources."""
+    if 'closed-corpus' in (case_dir/'input.md').read_text().lower():
+        return {'mode':'closed-corpus','records':[],'retrieval_calls':0}
+    import importlib.util
+    spec=importlib.util.spec_from_file_location('pptx_source_collect_boundary',Path(__file__).with_name('source_collect_boundary.py'))
+    boundary=importlib.util.module_from_spec(spec);spec.loader.exec_module(boundary)
+    return boundary.collect(__file__,case_dir,candidate_output,evidence_root,seed_urls(case_dir,candidate_output))

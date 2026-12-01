@@ -252,6 +252,17 @@ def main() -> int:
             if counters.get("gateway_image", 0) > counters.get("gateway", 0): errors.append(f"trace_counter_image_subset:{i}")
             previous_counters = dict(counters)
 
+    # A locator may name the actual control operated in the active page (its DOM id or CSS path) or an exact
+    # source row / JSON Pointer, not only the canonical target. Resolve such references in a private comparison
+    # view; the submitted trace and every action, state and screenshot stay as submitted.
+    from locator_reference_adapter import normalize_events
+    from workflow_browser import CONTROLS
+    submitted_events = events
+    events, locator_reference_bindings = normalize_events(
+        case_dir, events, truth.get("state_steps", []), CONTROLS.get(case_id))
+    position = {id(event): i for i, event in enumerate(submitted_events)}
+    event_by_id = {aid: events[position[id(event)]] for aid, event in event_by_id.items()}
+
     used = defaultdict(set)
     for step in truth.get("state_steps", []):
         found = find_event(events, step["action"], step["target"], used[step["action"]])
@@ -295,7 +306,11 @@ def main() -> int:
             if not resolved: errors.append(f"source_unauthorized_or_missing:{sid}"); canonical = None
             else:
                 path, canonical = resolved; expected_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-                if source.get("content_sha256") != expected_hash: errors.append(f"source_hash_mismatch:{sid}")
+                # The interface requires each source's content SHA-256 but does not name its JSON key: accept
+                # content_sha256 or sha256 (content_sha256 first) and reject two keys that declare different values.
+                declared_hash = source.get("content_sha256") if "content_sha256" in source else source.get("sha256")
+                hash_key_conflict = "content_sha256" in source and "sha256" in source and source["content_sha256"] != source["sha256"]
+                if declared_hash != expected_hash or hash_key_conflict: errors.append(f"source_hash_mismatch:{sid}")
             if source.get("access_depth") not in DEPTHS: errors.append(f"source_access_depth:{sid}")
             copy = dict(source); copy["canonical_path"] = canonical; sources_by_id[sid] = copy
             if canonical:
@@ -462,6 +477,7 @@ def main() -> int:
               "infrastructure_errors": infrastructure_errors, "hard_feature_valid": not workflow_errors,
               "hard_feature_errors": workflow_errors, "hard_feature_ceiling": 20,
               "expected_record_count": len(expected_by_id), "actual_record_count": len(records), "required_actions": {k: len(v) for k, v in truth.get("targets", {}).items()}, "observed_actions": dict(action_counts), "required_conflicts": len(truth.get("conflicts", [])), "observed_conflicts": len(conflict_by_id)}
+    result['locator_reference_bindings']=locator_reference_bindings
     result['browser_evidence']=browser_evidence
     args.result.parent.mkdir(parents=True, exist_ok=True); args.result.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return 0 if not errors else 2

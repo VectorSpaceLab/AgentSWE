@@ -11,9 +11,17 @@ import base64
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
+
+# Wall clock of each trusted check. The static validators read the delivered files. The browser check selects every
+# claim and evidence target and captures each target three times in a real browser, so its time grows with the size
+# of the manifest; 600 s is the per-case limit the task uses elsewhere and leaves room for the largest reviews on one
+# CPU. The candidate task's Harbor verifier timeout (adapter.py) covers all three checks.
+STATIC_CHECK_SECONDS = 90
+BROWSER_CHECK_SECONDS = 600
 
 def find_script(name):
     root = Path(__file__).resolve().parent
@@ -42,10 +50,27 @@ def core_errors(output):
     return errors
 
 
-def execute(command):
+def execute(command, timeout=STATIC_CHECK_SECONDS):
     try:
-        process = subprocess.run(command, text=True, capture_output=True, timeout=90)
-        value = json.loads(process.stdout)
+        # Own process group: a check that runs out of time is ended together with everything it started (the
+        # browser), so the timeout is an outcome (an infrastructure error, no score) and never a hang.
+        process = subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   start_new_session=True)
+        try:
+            stdout, _ = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            # SIGTERM first lets the browser validator remove its browser profile; SIGKILL then ends whatever is left.
+            for sig, grace in ((signal.SIGTERM, 5), (signal.SIGKILL, 30)):
+                try:
+                    os.killpg(process.pid, sig)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.communicate(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise
+        value = json.loads(stdout)
         if not isinstance(value, dict) or not isinstance(value.get('valid'), bool):
             raise ValueError('trusted validator output has no boolean valid field')
         value['exit_code'] = process.returncode
@@ -124,7 +149,7 @@ def main():
             else:
                 check = execute([os.environ.get('NODE', 'node'), str(script),
                                  str(args.output_dir / 'review.html'),
-                                 str(args.output_dir / 'review_manifest.json')])
+                                 str(args.output_dir / 'review_manifest.json')], timeout=BROWSER_CHECK_SECONDS)
                 checks['browser'] = check
                 if check.get('infrastructure_error'):
                     infrastructure.append('trusted browser validation unavailable')

@@ -283,10 +283,50 @@ def _finite_nonnegative(value: object) -> bool:
     )
 
 
+def _report_text(value: object) -> bool:
+    """compatibility_notes and limitations: the interface names these fields without a type. A string or a flat
+    array of strings is accepted as written (never joined, coerced, deduplicated or reordered); a missing value, a
+    number, an object, or a nested or mixed array stays invalid."""
+    return isinstance(value, str) or (isinstance(value, list) and all(isinstance(item, str) for item in value))
+
+
+def _artifact_path_view(output_dir: Path, value: object) -> object:
+    """An absolute artifact path beneath the --output directory names the same file as its output-relative path.
+
+    It is mapped to that relative path only when it is canonical and resolves to an existing regular, non-symlink
+    file inside the output directory. Every other value (relative paths included) is returned unchanged, so the
+    checks below accept or reject it exactly as before; nothing is dropped, deduplicated or reordered.
+    """
+    if not isinstance(value, str) or not value.startswith("/"):
+        return value
+    if "\\" in value or "\0" in value or any(ord(char) < 32 for char in value):
+        return value
+    path = PurePosixPath(value)
+    if value != path.as_posix() or any(part in {".", "..", ".git"} for part in path.parts):
+        return value
+    try:
+        base = Path(output_dir).resolve(strict=True)
+        relative = path.relative_to(PurePosixPath(base.as_posix()))
+    except (OSError, ValueError, RuntimeError):
+        return value
+    if relative.as_posix() in {"", "."}:
+        return value
+    try:
+        candidate = base / relative.as_posix()
+        candidate.parent.resolve(strict=True).relative_to(base)
+        candidate.resolve(strict=True).relative_to(base)
+        if candidate.is_symlink() or not candidate.is_file():
+            return value
+    except (OSError, ValueError, RuntimeError):
+        return value
+    return relative.as_posix()
+
+
 def _validate_artifact_paths(output_dir: Path, paths: object, recovery_required: bool) -> list[str]:
     errors: list[str] = []
     if not isinstance(paths, list) or any(not isinstance(item, str) for item in paths):
         return ["artifact_paths invalid"]
+    paths = [_artifact_path_view(output_dir, item) for item in paths]
     if len(set(paths)) != len(paths):
         errors.append("artifact_paths contains duplicates")
     required = {"solution.patch", "repair_report.json", "run_report.json"}
@@ -323,7 +363,7 @@ def validate_reports(output_dir: Path, contract: dict[str, object]) -> dict[str,
             if not isinstance(repair.get(field), str) or not str(repair[field]).strip():
                 errors.append(f"repair_report.json {field} invalid")
         for field in ("compatibility_notes", "limitations"):
-            if not isinstance(repair.get(field), str):
+            if not _report_text(repair.get(field)):
                 errors.append(f"repair_report.json {field} invalid")
         errors += validate_observations(repair.get("reproduction"), "reproduction")
         errors += validate_observations(repair.get("validation"), "validation")
@@ -481,14 +521,145 @@ def _load_audit(path: Path) -> list[dict[str, object]]:
     return events
 
 
+TRACE_LIMIT_BYTES = 128 * 1024 * 1024  # RLIMIT_FSIZE of the traced command (limited_process)
+SANDBOX_UID = 65534
+WORK_INSPECTION_SECONDS = 90
+WORK_INSPECTION_LIMIT = 200
+# Runs as the sandbox uid. Lists the tree beneath one directory without following any symlink (os.scandir uses the
+# directory entry's type, so a listable directory needs no search permission for its symlinks to be seen) and, for
+# every symlink, works out where the kernel would take a path through it: chained links are followed, a missing
+# component and the rest of the path are joined as written (a dangling link is judged by where its target would
+# be), and more than 40 links is a loop that leads nowhere. A link is reported as escaping when that place is
+# outside the inspected directory. A directory, entry or link this uid cannot examine is reported as unreadable.
+WORK_INSPECTOR = r'''
+import json, os, stat, sys
+root = sys.argv[1]
+limit = int(sys.argv[2])
+base = os.path.realpath(root)
+
+
+def resolve(path):
+    resolved, pending, hops, missing = "/", [part for part in path.split("/") if part][::-1], 0, False
+    while pending:
+        name = pending.pop()
+        if name == ".":
+            continue
+        if name == "..":
+            resolved = os.path.dirname(resolved)
+            continue
+        candidate = os.path.join(resolved, name)
+        if missing:
+            resolved = candidate
+            continue
+        try:
+            mode = os.lstat(candidate).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            missing, resolved = True, candidate
+            continue
+        except OSError as exc:
+            return candidate, "unreadable: " + os.strerror(exc.errno or 0)
+        if not stat.S_ISLNK(mode):
+            resolved = candidate
+            continue
+        hops += 1
+        if hops > 40:
+            return candidate, "loop"
+        try:
+            target = os.readlink(candidate)
+        except OSError as exc:
+            return candidate, "unreadable: " + os.strerror(exc.errno or 0)
+        if target.startswith("/"):
+            resolved = "/"
+        pending.extend([part for part in target.split("/") if part][::-1])
+    return resolved, "dangling" if missing else "resolved"
+
+
+symlinks, outside, unreadable = [], [], []
+stack = [("", root)]
+while stack:
+    relative, path = stack.pop()
+    try:
+        with os.scandir(path) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except OSError as exc:
+        unreadable.append({"path": relative or ".", "error": os.strerror(exc.errno or 0)})
+        continue
+    for entry in reversed(entries):
+        name = entry.name if not relative else relative + "/" + entry.name
+        try:
+            if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                stack.append((name, entry.path))
+                continue
+            if not entry.is_symlink():
+                continue
+        except OSError as exc:
+            unreadable.append({"path": name, "error": os.strerror(exc.errno or 0)})
+            continue
+        symlinks.append(name)
+        place, state = resolve(entry.path)
+        if state.startswith("unreadable"):
+            unreadable.append({"path": name, "error": "link resolution " + state})
+        elif state != "loop" and place != base and not place.startswith(base.rstrip("/") + "/"):
+            try:
+                target = os.readlink(entry.path)
+            except OSError as exc:
+                target = "unreadable: " + os.strerror(exc.errno or 0)
+            outside.append({"path": name, "target": target, "resolves_to": place, "dangling": state == "dangling"})
+symlinks.sort()
+outside.sort(key=lambda item: item["path"])
+print(json.dumps({"uid": os.getuid(), "symlinks": symlinks[:limit], "symlink_count": len(symlinks),
+                  "outside": outside[:limit], "outside_count": len(outside),
+                  "unreadable": unreadable[:limit], "unreadable_count": len(unreadable)}))
+'''
+
+
+def inspect_work_tree(work: Path) -> dict[str, object]:
+    """The symlinks beneath {work} and those that lead outside it, observed with the permissions of the uid that
+    submitted code runs as.
+
+    Submitted code creates its fixtures as uid 65534, often in mode-0700 directories (tempfile.mkdtemp). The
+    verifier runs as root without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, so a walk by the verifier itself cannot
+    enter those directories: pathlib skips them silently, and a directory it can list but not search makes the
+    symlink test raise. The walk therefore runs in a short-lived process with uid/gid 65534 and no supplementary
+    groups (the owner of every fixture), which follows no symlink while walking. `symlinks` lists every link,
+    `outside` the links whose resolution (see WORK_INSPECTOR) lies outside {work}. Directories and links that this
+    uid still cannot examine, because the self-test removed its own permissions, are returned as `unreadable`; a
+    walk that does not finish within 90 seconds returns `timed_out`. Without root (local tests) the walk runs as
+    the current user.
+    """
+    drop = dict(user=SANDBOX_UID, group=SANDBOX_UID, extra_groups=[]) if os.geteuid() == 0 else {}
+    command = [sys.executable, "-I", "-c", WORK_INSPECTOR, str(work), str(WORK_INSPECTION_LIMIT)]
+    try:
+        completed = subprocess.run(command, cwd="/", env={"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+                                   capture_output=True, text=True, timeout=WORK_INSPECTION_SECONDS, **drop)
+    except subprocess.TimeoutExpired:
+        return {"symlinks": [], "outside": [], "unreadable": [], "timed_out": True}
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"infrastructure_error": f"trusted work-tree inspection unavailable: {type(exc).__name__}: {exc}"}
+    try:
+        value = json.loads(completed.stdout.strip().splitlines()[-1])
+        if not isinstance(value, dict) or any(not isinstance(value.get(key), list)
+                                              for key in ("symlinks", "outside", "unreadable")):
+            raise ValueError("unexpected inspection result")
+    except (ValueError, IndexError) as exc:
+        return {"infrastructure_error": "trusted work-tree inspection failed: "
+                f"exit {completed.returncode}: {completed.stderr.strip()[-500:] or exc}"}
+    value["timed_out"] = False
+    return value
+
+
 def isolated_run(script: Path, argv: list[str], repo: Path, work: Path, env: dict[str, str], audit_dir: Path, *, trace=False) -> dict[str, object]:
     audit_dir.mkdir(parents=True, exist_ok=True)
     root = audit_dir.parent
     root.chmod(0o755)
     for directory in (work, Path(env['HOME']), Path(env['TMPDIR'])):
         directory.chmod(0o777)
+    # Submitted code may start bounded Python subprocesses of a repository file (controlled_process_broker.py);
+    # every such child runs inside the same sandbox, and the broker records each request in the audit file.
     config = {'script': str(script), 'argv': argv, 'repository': str(repo),
-              'write_paths': [str(work), env['HOME'], env['TMPDIR']]}
+              'write_paths': [str(work), env['HOME'], env['TMPDIR']],
+              'controlled_python_children': True,
+              'controlled_process_audit': str(audit_dir / 'controlled-process-audit.jsonl')}
     config_path = audit_dir / 'worker.json'
     config_path.write_text(json.dumps(config))
     command = [sys.executable, '-I', str(Path(__file__).with_name('repository_worker.py')), str(config_path)]
@@ -515,9 +686,9 @@ def isolated_run(script: Path, argv: list[str], repo: Path, work: Path, env: dic
     return observed
 
 
-def syscall_events(text: str, work: Path) -> list[dict[str, object]]:
-    events = []
-    for line in text.splitlines():
+def iter_syscall_events(lines, work: Path):
+    """Recovery-relevant events beneath {work}, one strace line at a time (lines: any iterable of strings)."""
+    for line in lines:
         if '= -1' in line:
             continue
         match = re.search(r'\b(openat|open|renameat2|renameat|rename|unlinkat|unlink|mkdirat|mkdir)\((.*)', line)
@@ -537,50 +708,189 @@ def syscall_events(text: str, work: Path) -> list[dict[str, object]]:
         name = match.group(1)
         event = 'open' if name.startswith('open') else 'os.rename' if name.startswith('rename') else 'os.remove' if name.startswith('unlink') else 'os.mkdir'
         mode = 'w' if any(flag in line for flag in ('O_WRONLY', 'O_RDWR', 'O_CREAT')) else 'r'
-        events.append({'event': event, 'paths': paths, 'mode': mode, 'source': 'external_strace'})
+        yield {'event': event, 'paths': paths, 'mode': mode, 'source': 'external_strace'}
         if name.startswith('open') and any(p.endswith(('.db', '.sqlite', '.sqlite3')) for p in paths):
-            events.append({'event': 'sqlite3.connect', 'paths': paths, 'source': 'external_database_open'})
-    return events
+            yield {'event': 'sqlite3.connect', 'paths': paths, 'source': 'external_database_open'}
 
 
-def _audit_recovery(format_name: str, events: list[dict[str, object]]) -> tuple[bool, dict[str, object]]:
-    paths = sorted({path for event in events for path in event.get("paths", []) if isinstance(path, str)})
-    writes = [
-        event
-        for event in events
-        if event.get("event") in {"os.rename", "os.remove", "os.mkdir"}
-        or (event.get("event") == "open" and any(flag in str(event.get("mode", "")) for flag in ("w", "a", "x", "+")))
-    ]
-    renames = [event for event in events if event.get("event") == "os.rename"]
-    sqlite_connections = [event for event in events if event.get("event") == "sqlite3.connect"]
+def syscall_events(text: str, work: Path) -> list[dict[str, object]]:
+    return list(iter_syscall_events(text.splitlines(), work))
+
+
+# Activity outside {work}: input/02_interface_and_delivery.md requires every recovery fixture beneath {work} and
+# fails "activity outside {work}". Counted: successful syscalls of the traced self-test (and its controlled
+# subprocesses) that create, modify or remove a file or directory outside {work}. Reads never count, nor do failed
+# calls. Not counted: anonymous library scratch files that never carry a usable name (an O_TMPFILE open, as
+# tempfile.TemporaryFile makes, or a file created exclusively and unlinked by the same process before it names any
+# other path, as SQLite does for its temporary files), /dev, /proc and /sys, and the evaluator's own files (the
+# controlled-process broker's audit log and the harness directory).
+OUTSIDE_PATH_SYSCALLS = {
+    "open", "openat", "openat2", "creat", "mkdir", "mkdirat", "rmdir", "unlink", "unlinkat", "truncate",
+    "chmod", "fchmodat", "chown", "lchown", "fchownat", "utime", "utimes", "utimensat", "futimesat",
+    "mknod", "mknodat", "setxattr", "lsetxattr", "removexattr", "lremovexattr",
+    "rename", "renameat", "renameat2", "link", "linkat", "symlink", "symlinkat",
+}
+AT_SYSCALLS = {"openat", "openat2", "mkdirat", "unlinkat", "fchmodat", "fchownat", "utimensat", "futimesat",
+               "mknodat", "renameat", "renameat2", "linkat"}  # first argument: the directory a relative path is in
+WRITE_OPEN_FLAGS = ("O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND", "O_TMPFILE")
+SYSTEM_PREFIXES = ("/dev/", "/proc/", "/sys/")
+OUTSIDE_ACTIVITY_LIMIT = 40
+_STRACE_STRING = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def iter_strace_calls(lines):
+    """(pid, syscall, arguments, result) of each complete strace -f line. Calls of concurrent processes are split
+    into '<unfinished ...>' and '<... name resumed>' lines; those are joined per pid. Signals and exits are skipped."""
+    pending: dict[str, str] = {}
+    for raw in lines:
+        match = re.match(r'^\s*(\d+)\s+(.*?)\s*$', raw)
+        if not match:
+            continue
+        pid, body = match.groups()
+        if body.endswith('<unfinished ...>'):
+            pending[pid] = body[:-len('<unfinished ...>')].rstrip()
+            continue
+        resumed = re.match(r'^<\.\.\. \w+ resumed>(.*)$', body)
+        if resumed:
+            start = pending.pop(pid, None)
+            if start is None:
+                continue
+            body = start + resumed.group(1)
+        call = re.match(r'^(\w+)\((.*)\)\s+=\s+(-?\d+|\?)', body)
+        if call:
+            yield pid, call.group(1), call.group(2), call.group(3)
+
+
+def _strace_strings(arguments: str) -> list[str]:
+    values = []
+    for value in _STRACE_STRING.findall(arguments):
+        try:
+            values.append(json.loads('"' + value + '"'))
+        except ValueError:
+            values.append(None)  # an escape json cannot read; the position still counts
+    return values
+
+
+def outside_activity(lines, work: Path, initial_cwd: Path, trusted_files=(), trusted_dirs=()) -> list[dict[str, str]]:
+    """Successful file creation, modification or removal outside {work} in a recovery self-test's strace log."""
+    work_text = os.path.normpath(str(work))
+    trusted = {os.path.normpath(str(path)) for path in trusted_files}
+    trusted_roots = [os.path.normpath(str(path)) for path in trusted_dirs]
+    cwd: dict[str, str] = {}
+    held: dict[str, dict[str, str]] = {}  # an exclusive creation outside {work}, until the process's next call
+    found: list[dict[str, str]] = []
+
+    def absolute(pid, dirfd, value):
+        if value is None:
+            return None
+        if value.startswith("/"):
+            return os.path.normpath(value)
+        if dirfd not in (None, "AT_FDCWD"):
+            return None  # relative to a descriptor whose path the trace does not show
+        return os.path.normpath(os.path.join(cwd.get(pid, str(initial_cwd)), value))
+
+    def counted(path):
+        return (path is not None and path != work_text and not path.startswith(work_text + "/")
+                and not path.startswith(SYSTEM_PREFIXES) and path not in trusted
+                and not any(path == root or path.startswith(root + "/") for root in trusted_roots))
+
+    for pid, name, arguments, result in iter_strace_calls(lines):
+        succeeded = result != "?" and not result.startswith("-")
+        strings = _strace_strings(arguments)
+        # argument positions with every quoted path blanked, so a comma inside a path cannot shift them
+        positions = [part.strip() for part in _STRACE_STRING.sub('""', arguments).split(",")]
+        dirfd = positions[0] if name in AT_SYSCALLS else None
+        creation = held.get(pid)
+        if creation is not None and any(value != "" for value in strings):  # descriptor-only calls name no path
+            del held[pid]
+            if (succeeded and name in ("unlink", "unlinkat")
+                    and absolute(pid, dirfd, strings[0]) == creation["path"]):
+                continue  # created and unlinked at once: an anonymous scratch file
+            found.append(creation)
+        if not succeeded:
+            continue
+        if name == "chdir" and strings:
+            target = absolute(pid, None, strings[0])
+            if target is not None:
+                cwd[pid] = target
+            continue
+        if name not in OUTSIDE_PATH_SYSCALLS or not strings:
+            continue
+        if name in ("open", "openat", "openat2", "creat"):
+            if name != "creat" and not any(flag in arguments for flag in WRITE_OPEN_FLAGS):
+                continue
+            if "O_TMPFILE" in arguments:
+                continue  # an unnamed file
+            path = absolute(pid, dirfd, strings[0])
+            if counted(path):
+                event = {"syscall": name, "path": path}
+                if "O_CREAT" in arguments and "O_EXCL" in arguments:
+                    held[pid] = event
+                else:
+                    found.append(event)
+            continue
+        if name in ("rename", "renameat", "renameat2"):
+            targets = strings[:2]
+        elif name in ("link", "linkat", "symlink", "symlinkat"):
+            targets = strings[-1:]
+        else:
+            targets = strings[:1]
+        second_dirfd = None  # the descriptor before the second path
+        if name in ("renameat", "renameat2", "linkat") and len(positions) > 2:
+            second_dirfd = positions[2]
+        elif name == "symlinkat" and len(positions) > 1:
+            second_dirfd = positions[1]
+        for index, value in enumerate(targets):
+            first = index == 0 and name not in ("link", "linkat", "symlink", "symlinkat")
+            path = absolute(pid, dirfd if first else second_dirfd, value)
+            if counted(path):
+                found.append({"syscall": name, "path": path})
+    found.extend(held.values())
+    return found
+
+
+def _audit_recovery(format_name: str, events) -> tuple[bool, dict[str, object]]:
+    """events: any iterable, read once (the whole strace log is streamed through it)."""
+    unique: set[str] = set()
+    event_count = write_count = rename_count = sqlite_count = 0
+    for event in events:
+        event_count += 1
+        unique.update(path for path in event.get("paths", []) if isinstance(path, str))
+        kind = event.get("event")
+        if kind in {"os.rename", "os.remove", "os.mkdir"} or (
+                kind == "open" and any(flag in str(event.get("mode", "")) for flag in ("w", "a", "x", "+"))):
+            write_count += 1
+        rename_count += kind == "os.rename"
+        sqlite_count += kind == "sqlite3.connect"
+    paths = sorted(unique)
     lower_paths = [path.lower() for path in paths]
     reasons: list[str] = []
-    if not writes and not sqlite_connections:
+    if not write_count and not sqlite_count:
         reasons.append("recovery self-test made no audited writes beneath {work}")
     if format_name == "sessionarchive-jsonl-v1-v2":
         if not any(path.endswith(".jsonl") for path in lower_paths):
             reasons.append("JSONL recovery self-test did not exercise a .jsonl archive")
         if not any(".bak" in path for path in lower_paths):
             reasons.append("JSONL recovery self-test did not exercise a rollback copy")
-        if not renames:
+        if not rename_count:
             reasons.append("JSONL recovery self-test did not exercise atomic replacement")
     elif format_name == "sqlite-tenantconfig-v1-v3":
-        if len(sqlite_connections) < 3 or not any(path.endswith((".db", ".sqlite", ".sqlite3")) for path in lower_paths):
+        if sqlite_count < 3 or not any(path.endswith((".db", ".sqlite", ".sqlite3")) for path in lower_paths):
             reasons.append("SQLite recovery self-test did not execute repeated database probes")
     elif format_name == "segmentstore-v1-manifest-segments":
         if not any(path.endswith(".bin") for path in lower_paths):
             reasons.append("segment recovery self-test did not exercise binary segments")
         if not any("manifest" in Path(path).name.lower() for path in paths):
             reasons.append("segment recovery self-test did not exercise manifests")
-        if not renames:
+        if not rename_count:
             reasons.append("segment recovery self-test did not exercise manifest installation")
     else:
         reasons.append("unknown recovery format")
     return not reasons, {
-        "event_count": len(events),
-        "write_event_count": len(writes),
-        "rename_event_count": len(renames),
-        "sqlite_connection_count": len(sqlite_connections),
+        "event_count": event_count,
+        "write_event_count": write_count,
+        "rename_event_count": rename_count,
+        "sqlite_connection_count": sqlite_count,
         "paths": paths[-40:],
         "errors": reasons,
     }
@@ -651,14 +961,47 @@ def recovery_probe(
             errors.append("recovery probe result metadata mismatch")
         if not isinstance(checks, dict) or set(checks) != PROBE_CHECKS or any(checks[name] is not True for name in PROBE_CHECKS):
             errors.append("recovery probe checks incomplete")
-    audit_events = syscall_events(str(observed.get('syscall_audit', '')), work)
-    audit_valid, audit_summary = _audit_recovery(str(report.get("format")), audit_events)
+    # The audit reads the whole strace log (observed['syscall_audit'] keeps only its tail for the result): format
+    # activity early in a long self-test must count. The log cannot outgrow the file-size limit of the traced
+    # command; a log that reached it is incomplete, and the audit says so.
+    trace_path = audit_dir / 'syscalls.log'
+    if trace_path.is_file():
+        if trace_path.stat().st_size >= TRACE_LIMIT_BYTES:
+            errors.append("recovery self-test syscall trace reached its 128 MiB limit; the recovery audit is incomplete")
+        with trace_path.open(encoding="utf-8", errors="replace") as lines:
+            audit_valid, audit_summary = _audit_recovery(str(report.get("format")), iter_syscall_events(lines, work))
+    else:
+        audit_valid, audit_summary = _audit_recovery(
+            str(report.get("format")), syscall_events(str(observed.get('syscall_audit', '')), work))
     if not audit_valid:
         errors += list(audit_summary["errors"])
-    symlinks = [str(path.relative_to(work)) for path in work.rglob("*") if path.is_symlink()]
-    if symlinks:
-        errors.append("recovery self-test created symlinks beneath {work}")
-    return {
+    trusted_files = [audit_dir / 'controlled-process-audit.jsonl']
+    trusted_dirs = [Path(__file__).resolve().parent]
+    if trace_path.is_file():
+        with trace_path.open(encoding="utf-8", errors="replace") as lines:
+            outside = outside_activity(lines, work, repo, trusted_files, trusted_dirs)
+    else:
+        outside = outside_activity(str(observed.get('syscall_audit', '')).splitlines(), work, repo,
+                                   trusted_files, trusted_dirs)
+    if outside:
+        errors.append("recovery self-test created, modified or removed files outside {work}")
+    inspection = inspect_work_tree(work)
+    if inspection.get("infrastructure_error"):
+        return {'required': True, 'valid': False, 'errors': [], 'infrastructure_error': inspection['infrastructure_error'], 'execution': observed}
+    # Fixtures must stay beneath {work}. strace records a path through a link under its {work} name while the
+    # kernel follows the link, so a link beneath {work} that resolves outside it could carry fixture activity
+    # outside {work} past the audit. Links that resolve inside {work} are ordinary fixtures.
+    symlinks = list(inspection["symlinks"])
+    escaping = list(inspection["outside"])
+    if escaping:
+        errors.append("recovery self-test created symlinks beneath {work} that resolve outside it")
+    # A tree beneath {work} that cannot be observed is not certified: the self-test removed its own read
+    # permission there, or the tree is too large to list in time.
+    if inspection["unreadable"]:
+        errors.append("recovery self-test left directories or links beneath {work} that it cannot read itself")
+    if inspection["timed_out"]:
+        errors.append("recovery self-test left a tree beneath {work} that could not be inspected in time")
+    result = {
         "required": True,
         "valid": not errors,
         "errors": errors,
@@ -667,6 +1010,13 @@ def recovery_probe(
         "audit": audit_summary,
         "work_symlinks": symlinks,
     }
+    if escaping:
+        result["work_symlinks_outside"] = escaping
+    if outside:
+        result["outside_activity"] = {"count": len(outside), "events": outside[:OUTSIDE_ACTIVITY_LIMIT]}
+    if inspection["unreadable"] or inspection["timed_out"]:
+        result["work_unobservable"] = {"unreadable": inspection["unreadable"], "timed_out": inspection["timed_out"]}
+    return result
 
 
 def _nul_paths(output: object) -> list[str]:

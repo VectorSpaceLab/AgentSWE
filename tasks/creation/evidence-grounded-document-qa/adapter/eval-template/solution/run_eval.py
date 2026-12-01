@@ -70,10 +70,11 @@ class EvalRequestError(RuntimeError):
         self.attempts = attempts
 
 
-# A judge reports an infrastructure failure in prose only with the standalone token
-# INFRASTRUCTURE_ERROR or INFRASTRUCTURE_INVALID (any case, no letter, digit or underscore on
-# either side). Prose such as "evaluator-side infrastructure errors" and longer identifiers such
-# as INFRASTRUCTURE_ERRORS are not markers; the structured evaluation_state still is.
+# The judge's prose (assessment, major_errors) is read for an infrastructure marker only when its
+# structured evaluation_state is missing or not one of the three states. A marker is then the
+# standalone token INFRASTRUCTURE_ERROR or INFRASTRUCTURE_INVALID (any case, no letter, digit or
+# underscore on either side). Prose such as "evaluator-side infrastructure errors" and longer
+# identifiers such as INFRASTRUCTURE_ERRORS are not markers.
 INFRASTRUCTURE_MARKER = re.compile(r"(?<!\w)INFRASTRUCTURE_(?:ERROR|INVALID)(?!\w)", re.IGNORECASE)
 
 
@@ -82,9 +83,16 @@ def normalize_evaluation_state(
     harness: dict[str, object],
     transport_errors: list[str],
 ) -> str:
-    """Make infrastructure classification deterministic and non-scoreable."""
+    """Make infrastructure classification deterministic and non-scoreable.
+
+    The transport and the harness decide first. The judge's structured evaluation_state, when it is one of the
+    three states, decides next; its prose is only the fallback for a missing or unknown state.
+    """
     if transport_errors or harness.get("evaluation_state") == "infrastructure_error":
         return "infrastructure_error"
+    state = model_result.get("evaluation_state")
+    if state in {"scoreable", "fatal_zero", "infrastructure_error"}:
+        return str(state)
     assessment = str(model_result.get("assessment", "")).upper()
     major_errors = model_result.get("major_errors", [])
     marker_text = "\n".join(
@@ -93,9 +101,6 @@ def normalize_evaluation_state(
     )
     if INFRASTRUCTURE_MARKER.search(marker_text):
         return "infrastructure_error"
-    state = model_result.get("evaluation_state")
-    if state in {"scoreable", "fatal_zero", "infrastructure_error"}:
-        return str(state)
     fallback = harness.get("evaluation_state", "scoreable")
     return str(fallback) if fallback in {"scoreable", "fatal_zero"} else "scoreable"
 

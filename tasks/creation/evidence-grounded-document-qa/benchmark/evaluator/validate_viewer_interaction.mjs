@@ -98,6 +98,14 @@ const browserCall = (method, params = {}) => new Promise((resolve, reject) => {
   pending.set(id, { resolve, reject });
   browserSocket.send(JSON.stringify({ id, method, params }));
 });
+// Chromium may drop the DevTools socket before it answers Browser.close; an unanswered close must not leave the
+// process to exit on an unsettled await (exit code 13) after the result has been written, so wait at most 5 s, and
+// at most 5 s more for Chromium to exit so that its profile directory can be removed.
+const closeBrowser = async () => {
+  const timer = ms => new Promise(resolve => setTimeout(resolve, ms));
+  try { await Promise.race([browserCall("Browser.close"), timer(5000)]); } catch {}
+  if (child.exitCode === null && child.signalCode === null) await Promise.race([new Promise(resolve => child.once("exit", resolve)), timer(5000)]);
+};
 const target = await browserCall("Target.createTarget", { url: "about:blank" });
 const targetInfo = await browserCall("Target.attachToTarget", { targetId: target.targetId, flatten: true });
 const sessionId = targetInfo.sessionId;
@@ -128,7 +136,7 @@ const fontHealth = await evaluate(`(()=>{
 })()`);
 if (!(fontHealth.width > 10 && fontHealth.height > 5)) {
   console.log(JSON.stringify({valid:false,skipped:true,reason:'trusted browser cannot render ordinary text',font_health:fontHealth},null,2));
-  try { await browserCall('Browser.close'); } catch {}
+  await closeBrowser();
   browserSocket.close(); cleanup(); process.exit(2);
 }
 const reviewUrl = pathToFileURL(path.resolve(reviewArg)).href;
@@ -206,6 +214,10 @@ interaction = await evaluate(`(async()=>{
     return before!==plain||before!==initialAppearance.get(id);
   };
   const domSet=targets=>Object.keys(targets).filter(id=>selected(targets[id].dom_id));
+  // DOM IDs are checked on the live page the review's scripts built: after load and after the last selection. The
+  // scans run outside the selection loops, so every observation of a selection is timed exactly as before.
+  const duplicateDomIds=()=>{const seen=new Set(),duplicate=new Set();for(const el of document.querySelectorAll('[id]')){if(!el.id)continue;if(seen.has(el.id))duplicate.add(el.id);seen.add(el.id);}return [...duplicate];};
+  const initialDuplicateDomIds=duplicateDomIds();
   const domObservation=()=>({claims:domSet(manifest.claim_targets),evidence:domSet(manifest.evidence_targets),
     visiblyMarkedClaims:domSet(manifest.claim_targets).filter(id=>visiblyMarked(manifest.claim_targets[id].dom_id)),
     visiblyMarkedEvidence:domSet(manifest.evidence_targets).filter(id=>visiblyMarked(manifest.evidence_targets[id].dom_id))});
@@ -253,18 +265,20 @@ interaction = await evaluate(`(async()=>{
     const state=api.getState(), et=manifest.evidence_targets[evidenceId], claimId=state.selected_claim_id, ct=claimId?manifest.claim_targets[claimId]:null;
     evidenceChecks.push({evidenceId,state,dom:domObservation(),hash:location.hash,claimVisible:!!ct&&selected(ct.dom_id),evidenceVisible:selected(et.dom_id),sourceVisible:selected(et.source_dom_id),sourceMeaningful:meaningful(et.source_dom_id),sourceProof:await sourceProof(et)});
   }
-  return {claimChecks,evidenceChecks};
+  return {initialDuplicateDomIds,finalDuplicateDomIds:duplicateDomIds(),claimChecks,evidenceChecks};
 })()`);
 } catch (error) {
   console.log(JSON.stringify({ valid: false, skipped: false,
     errors: ["candidate review interaction failed: " + String(error)],
     checked_claims: 0, checked_evidence: 0 }, null, 2));
-  try { await browserCall("Browser.close"); } catch {}
+  await closeBrowser();
   browserSocket.close();
   cleanup();
   process.exit(1);
 }
 
+const duplicateDomIds=[...new Set([...interaction.initialDuplicateDomIds,...interaction.finalDuplicateDomIds])];
+if (duplicateDomIds.length) errors.push("review.html has duplicate DOM IDs: "+duplicateDomIds.slice(0,10).join(", "));
 const sameIds = (actual, expected) => Array.isArray(actual) && actual.length === expected.length && [...actual].sort().join("\u0000") === [...expected].sort().join("\u0000");
 const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
 const sameLocator=(a,b)=>JSON.stringify(canonical(a))===JSON.stringify(canonical(b));
@@ -377,7 +391,7 @@ if (!errors.length) {
   }
 }
 writeSync(1, JSON.stringify({ valid: errors.length === 0, skipped: false, executable, errors, checked_claims: claimIds.length, checked_evidence: evidenceIds.length, requested_urls: requestedUrls, interaction_checks: interaction, pixel_checks:pixelChecks, screenshots }, null, 2) + '\n');
-try { await browserCall("Browser.close"); } catch {}
+await closeBrowser();
 browserSocket.close();
 cleanup();
 process.exit(errors.length ? 1 : 0);

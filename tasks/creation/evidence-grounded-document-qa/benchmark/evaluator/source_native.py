@@ -327,9 +327,14 @@ class SourceInspector:
         }
 
     def source(self, source_id: str) -> Path:
-        if source_id not in self.assets:
+        # A source ID is the case-relative path of an asset; the asset directory prefix is optional, so
+        # "assets/report.pdf" and "report.pdf" name the same file.
+        path = self.assets.get(source_id)
+        if path is None and source_id.startswith("assets/"):
+            path = self.assets.get(source_id[len("assets/"):])
+        if path is None:
             raise ValueError(f"unknown or unsafe source {source_id!r}")
-        return self.assets[source_id]
+        return path
 
     def validate(self, source_id: str, locator: dict[str, Any], observation: str) -> ValidationResult:
         path = self.source(source_id)

@@ -371,7 +371,7 @@ network_mode = "allowlist"
 allowed_hosts = ["gateway.example.com", "judge.example.com"]
 
 [verifier]
-timeout_sec = 660.0
+timeout_sec = 900.0
 user = "root"
 environment_mode = "separate"
 network_mode = "no-network"
